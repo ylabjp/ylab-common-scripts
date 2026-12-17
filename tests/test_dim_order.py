@@ -68,6 +68,19 @@ def test_a_real_time_series_survives():
         assert np.all(got[t] == t)
 
 
+def test_canonical_dask_input_gets_no_extra_layer():
+    """既に ``TCZYX`` の dask 配列は、そのまま返すこと。
+
+    何もしない ``transpose`` でも dask はチャンクごとの仕事を 1 つ足す。遅延で読んだ
+    大きい stack (1 面 8 チャンク) では、それだけで読み出しが 4 割遅くなった。
+    """
+    import dask.array as da
+
+    data = da.zeros((3, 2, 4, 6, 5), dtype="uint16", chunks=(1, 1, 1, 3, 5))
+
+    assert to_tczyx(data, "TCZYX") is data
+
+
 def test_a_time_series_without_c_or_z_is_filled_in():
     got = to_tczyx(np.zeros((3, 6, 5), np.uint16), "TYX")
 
