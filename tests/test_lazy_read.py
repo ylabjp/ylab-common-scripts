@@ -197,3 +197,178 @@ def test_the_returned_list_is_a_copy(zcyx_file):
     open_lazy_readers(zcyx_file).clear()
 
     assert open_lazy_reader_count(zcyx_file) == 1
+
+
+# ---- 読み出しの並列: TIFF のセグメント 1 つ = 1 チャンク ------------------------
+
+def _write_tczyx(path, data, **options):
+    """``data`` (TCZYX) を OME-TIFF に書く。``options`` は tifffile の書き方。"""
+    with tifffile.TiffWriter(str(path), ome=True,
+                             byteorder=options.pop("byteorder", "<")) as tif:
+        tif.write(data, metadata={"axes": "TCZYX"}, photometric="minisblack", **options)
+    return path
+
+
+#: 300 x 200 の面を、端のセグメントが半端になる切り方で書く。
+LAYOUTS = {
+    # 最後の strip が短い (300 = 64 * 4 + 44)
+    "zlib strips": dict(compression="zlib", rowsperstrip=64),
+    # 下と右の tile が画像の外にはみ出す (300 x 200 を 64 x 48 で)
+    "zlib tiles": dict(compression="zlib", tile=(64, 48)),
+    # 画素が切れ目なく並ぶ系列 (tifffile の series.dataoffset がある)
+    "uncompressed": dict(),
+    "big-endian zlib": dict(compression="zlib", byteorder=">"),
+}
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_every_layout_reads_the_pixels_tifffile_reads(tmp_path, layout):
+    """セグメントの位置を自前で引いているので、切り方ごとに tifffile と突き合わせる。"""
+    data = np.random.default_rng(0).integers(0, 4096, (2, 3, 4, 300, 200), dtype=np.uint16)
+    path = _write_tczyx(tmp_path / "volume.ome.tif", data, **LAYOUTS[layout])
+    try:
+        got = np.asarray(read_lazy_tczyx(path))
+    finally:
+        close_lazy_readers(path)
+
+    assert got.dtype == np.uint16  # ビッグエンディアンも計算機の並びで返す
+    assert np.array_equal(got, tifffile.imread(path))
+    assert np.array_equal(got, data)
+
+
+def test_an_imagej_stack_with_one_ifd_reads(tmp_path):
+    """IFD が先頭の 1 つしかない ImageJ の stack (truncate) も読めること。
+
+    2 枚目以降のページはファイルに無く、1 枚目の位置からページの大きさずつ
+    ずらして読む。
+    """
+    data = np.random.default_rng(1).integers(0, 4096, (2, 4, 3, 30, 20), dtype=np.uint16)
+    path = tmp_path / "hyperstack.tif"
+    tifffile.imwrite(str(path), data, imagej=True, metadata={"axes": "TZCYX"}, truncate=True)
+    try:
+        got = np.asarray(read_lazy_tczyx(path))
+    finally:
+        close_lazy_readers(path)
+
+    assert np.array_equal(got, data.transpose(0, 2, 1, 3, 4))
+
+
+@pytest.mark.parametrize("layout, rows, cols", [
+    ("zlib strips", (64, 64, 64, 64, 44), (200,)),
+    ("zlib tiles", (64, 64, 64, 64, 44), (48, 48, 48, 48, 8)),
+])
+def test_the_chunks_are_the_tiff_segments(tmp_path, layout, rows, cols):
+    """チャンクの切れ目が TIFF のセグメントの切れ目であること。
+
+    以前の zarr 経由の読み方と同じ切れ目なので、この配列から先の dask の計算
+    (チャンクごとの和や平均) は以前と同じ順で足し合わされ、同じ値になる。
+    """
+    data = np.zeros((2, 3, 4, 300, 200), np.uint16)
+    path = _write_tczyx(tmp_path / "volume.ome.tif", data, **LAYOUTS[layout])
+    try:
+        array = read_lazy_tczyx(path)
+    finally:
+        close_lazy_readers(path)
+
+    assert array.chunks == ((1, 1), (1, 1, 1), (1, 1, 1, 1), rows, cols)
+
+
+def test_an_empty_segment_reads_as_the_page_nodata(tmp_path):
+    """バイト数 0 のセグメントは、ページの nodata (既定 0) で埋めて返すこと。
+
+    以前の zarr 経由の読み方と同じ扱い。``tifffile.imread`` はこの形を読めない
+    (位置が残っているので 0 バイトを復号しにいって落ちる、tifffile 2026.3.3 実測)。
+    """
+    data = np.arange(2 * 128 * 96, dtype=np.uint16).reshape(1, 1, 2, 128, 96) + 1
+    path = _write_tczyx(tmp_path / "sparse.ome.tif", data, compression="zlib", tile=(64, 48))
+    with tifffile.TiffFile(str(path), mode="r+b") as tif:
+        tag = tif.pages[1].tags["TileByteCounts"]
+        counts = list(tag.value)
+        counts[1] = 0  # 2 面目の右上の tile
+        tag.overwrite(counts)
+    try:
+        got = np.asarray(read_lazy_tczyx(path))
+    finally:
+        close_lazy_readers(path)
+
+    expected = data.copy()
+    expected[0, 0, 1, :64, 48:] = 0
+    assert np.array_equal(got, expected)
+
+
+def test_a_multifile_ome_reads_its_siblings(tmp_path):
+    """兄弟ファイルにまたがる OME も、兄弟の面を読むこと。
+
+    tifffile は兄弟を開いて面の一覧を作ったあと閉じる。読むときに開き直す
+    必要がある (tifffile の zarr ストアと同じく ``FileCache`` が開き直す)。
+    """
+    from ome_multifile_fixture import write_ome_master
+
+    names = [f"ChanA_001_001_001_{t:03d}.tif" for t in range(1, 7)]
+    for t, name in enumerate(names, 1):
+        tifffile.imwrite(tmp_path / name, np.full((8, 8), t, np.uint16))
+    master = tmp_path / names[3]
+    write_ome_master(master, names, len(names))
+    try:
+        got = np.asarray(read_lazy_tczyx(master))
+    finally:
+        close_lazy_readers(master)
+
+    assert got.shape == (6, 1, 1, 8, 8)
+    for t in range(6):
+        assert np.all(got[t] == t + 1)
+
+
+def test_segments_are_decoded_in_parallel(tmp_path, monkeypatch):
+    """2 つのセグメントの復号が同時に走ること。
+
+    以前の zarr 経由の読み方は、復号を zarr のイベントループのスレッド 1 本で
+    順に行っていた (dask のスレッド数に関係なく 1 コア)。ここでは復号の入口で
+    2 つがそろうまで待たせる。復号を順に行う読み方 (錠の中で復号するものも
+    含む) では、1 つ目が待ったまま 2 つ目が始まらず、時間切れで落ちる。
+    """
+    import threading
+
+    import dask
+
+    data = np.random.default_rng(2).integers(0, 4096, (1, 1, 1, 128, 64), dtype=np.uint16)
+    path = _write_tczyx(tmp_path / "two_strips.ome.tif", data,
+                        compression="zlib", rowsperstrip=64)
+
+    both_decoding = threading.Barrier(2, timeout=10)
+    original = tifffile.TiffPage.decode  # functools.cached_property
+
+    def decode(page):
+        decode_segment = original.func(page)
+
+        def waiting(*args, **kwargs):
+            both_decoding.wait()
+            return decode_segment(*args, **kwargs)
+        return waiting
+
+    monkeypatch.setattr(tifffile.TiffPage, "decode", property(decode))
+    try:
+        array = read_lazy_tczyx(path)
+        assert array.numblocks == (1, 1, 1, 2, 1)
+        with dask.config.set(scheduler="threads", num_workers=2):
+            got = np.asarray(array)
+    finally:
+        close_lazy_readers(path)
+
+    assert np.array_equal(got, data)
+
+
+def test_a_pyramid_gives_none_as_before(tmp_path):
+    """解像度の階層を持つ系列は、以前と同じく ``None`` (実体で読む経路へ)。
+
+    以前の zarr 経由の読み方では、階層があると zarr の配列ではなくグループに
+    なり、読めずに ``None`` を返していた。階層の扱いを変えるなら別の変更にする。
+    """
+    data = np.zeros((2, 128, 128), np.uint16)
+    path = tmp_path / "pyramid.ome.tif"
+    with tifffile.TiffWriter(str(path), ome=True) as tif:
+        tif.write(data, subifds=1, metadata={"axes": "ZYX"}, tile=(64, 64))
+        tif.write(data[:, ::2, ::2], subfiletype=1, tile=(64, 64))
+
+    assert read_lazy_tczyx(path) is None
+    assert open_lazy_reader_count(path) == 0
