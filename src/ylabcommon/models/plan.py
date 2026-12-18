@@ -546,8 +546,9 @@ class PlanMouse(BaseModel):
     """マウス 1 個体分の名簿と、日ごとの実験台(operant chamber)割当。
 
     ``bench`` は day ラベル -> チャンバー名 (例 ``{"day01": "B10"}``) の辞書。
-    ``bw_before`` / ``bw_after`` は day ラベル -> 給水前 / 給水後の体重 g の辞書
-    (例 ``{"day01": 23.4}``)。給水管理では bw_before を当日体重として用いる。
+    ``bw_before`` / ``bw_after`` は day ラベル -> 実験前(セッション前)/ 実験後(セッション後、
+    給水前)の体重 g の辞書(例 ``{"day01": 23.4}``)。セッションの無い日は計量が 1 回なので、
+    両方に同じ値を入れる(etani、2026-12-16)。給水管理では bw_before を当日体重として用いる。
     ``water_adjust`` は day ラベル -> その日に実際に与えた水分量 ml の辞書
     (実績値。BodyWeight.Water_adjust 由来)。GUI が算出する推奨給水量とは別に保持する。
     標準体重 std_bw は保存せず日齢と settings.yaml から算出する。
