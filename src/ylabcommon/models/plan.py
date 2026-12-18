@@ -549,9 +549,10 @@ class PlanMouse(BaseModel):
     ``bw_before`` / ``bw_after`` は day ラベル -> 実験前(セッション前)/ 実験後(セッション後、
     給水前)の体重 g の辞書(例 ``{"day01": 23.4}``)。セッションの無い日は計量が 1 回なので、
     両方に同じ値を入れる(etani、2026-12-16)。給水管理では bw_before を実験前の体重として用いる。
-    ``water_adjust`` は day ラベル -> 実験後に補うために与える給水量 ml の辞書
-    (``bw_after`` から計算される。etani、2026-12-18。BodyWeight.Water_adjust 由来)。
-    GUI が算出する推奨給水量とは別に保持する。
+    ``water_adjust`` は day ラベル -> 給水量の補正 ml の辞書(BodyWeight.Water_adjust 由来)。
+    給水量は ``目標体重 - bw_after + water_adjust`` で算出し、その日の値が無ければ計画の
+    ``daily_evaporation_ml`` を使う(behavior-config ``plan_ops.mouse_timeline``。etani、2026-12-18)。
+    算出した給水量そのものは保存しない。
     標準体重 std_bw は保存せず日齢と settings.yaml から算出する。
     ``phase`` / ``session`` は day ラベル -> その個体・その日の phase / session の辞書。
     同じ日でも個体によって進度がずれることがあるので、その日の標準(ステップ)を
