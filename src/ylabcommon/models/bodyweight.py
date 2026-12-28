@@ -157,11 +157,10 @@ def water_ml(target_bw: Optional[float], bw_after: Optional[float],
     return target_bw - bw_after + (water_adjust or 0.0)
 
 
-def effective_water_adjust(plan: "ExperimentPlan", mouse: "PlanMouse",
-                           label: str) -> Optional[float]:
-    """その日の ``water_adjust``。無ければ計画の ``daily_evaporation_ml``。"""
-    v = mouse.water_adjust.get(label)
-    return v if v is not None else plan.daily_evaporation_ml
+def effective_water_adjust(recorded: Optional[float],
+                           evaporation: Optional[float]) -> Optional[float]:
+    """その日に効く ``water_adjust``: 記録があればそれ、無ければ計画の ``daily_evaporation_ml``。"""
+    return recorded if recorded is not None else evaporation
 
 
 @dataclass(frozen=True)
@@ -181,19 +180,30 @@ class BodyWeightDay:
     water: Optional[float]
 
 
-def bodyweight_day(plan: "ExperimentPlan", mouse: "PlanMouse", day: int,
-                   model: BodyWeightModel) -> BodyWeightDay:
-    """1 日分の値。日齢は ``PlanMouse.age_on(day)``(基準計量の日からの日数)。"""
+def bodyweight_values(mouse: "PlanMouse", day: int, model: BodyWeightModel,
+                      ratio: Optional[float], evaporation: Optional[float]) -> BodyWeightDay:
+    """1 日分の値。制限比と蒸発量を引数で受ける(Plan Editor が保存前の入力欄の値で
+    計算するため)。計画の値で計算するなら :func:`bodyweight_day`。
+
+    日齢は ``PlanMouse.age_on(day)``(基準計量の日からの日数)。
+    """
     label = f"day{day}"
     age = mouse.age_on(day)
-    target = model.restricted(age, plan.water_restriction_ratio)
+    target = model.restricted(age, ratio)
     bw_after = mouse.bw_after.get(label)
-    wa = effective_water_adjust(plan, mouse, label)
+    wa = effective_water_adjust(mouse.water_adjust.get(label), evaporation)
     return BodyWeightDay(
         day=day, age=age, std_bw=model.curve.std_bw(age, mouse.sex),
         free_feeding_bw=model.free_feeding(age), target_bw=target,
         bw_before=mouse.bw_before.get(label), bw_after=bw_after,
         water_adjust=wa, water=water_ml(target, bw_after, wa))
+
+
+def bodyweight_day(plan: "ExperimentPlan", mouse: "PlanMouse", day: int,
+                   model: BodyWeightModel) -> BodyWeightDay:
+    """1 日分の値。制限比と蒸発量は計画の ``water_restriction_ratio`` / ``daily_evaporation_ml``。"""
+    return bodyweight_values(mouse, day, model, plan.water_restriction_ratio,
+                             plan.daily_evaporation_ml)
 
 
 def bodyweight_days(plan: "ExperimentPlan", trial: "ExperimentTrial", mouse: "PlanMouse",
