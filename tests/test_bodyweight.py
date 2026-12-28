@@ -23,6 +23,8 @@ from ylabcommon.models.bodyweight import (  # noqa: E402
     StandardGrowthCurve,
     bodyweight_day,
     bodyweight_days,
+    bodyweight_values,
+    effective_water_adjust,
     water_ml,
 )
 from ylabcommon.models.plan import (  # noqa: E402
@@ -147,3 +149,18 @@ def test_bodyweight_days_follow_the_trial_unless_given():
     plan, trial = _plan(mouse)
     assert [d.day for d in bodyweight_days(plan, trial, mouse, CURVE)] == [-2, 1, 2]
     assert [d.day for d in bodyweight_days(plan, trial, mouse, CURVE, days=[1])] == [1]
+
+
+def test_values_take_the_ratio_and_evaporation_as_given():
+    """Plan Editor は保存前の入力欄の値で計算する。計画の値ではなく、渡した値が効く。"""
+    mouse = _mouse(bw_after={"day1": 17.0})
+    m = BodyWeightModel.for_mouse(mouse, CURVE)
+    d = bodyweight_values(mouse, 1, m, ratio=0.9, evaporation=0.5)
+    assert d.target_bw == pytest.approx(20.3 * 0.9)
+    assert d.water == pytest.approx(20.3 * 0.9 - 17.0 + 0.5)
+
+
+def test_effective_water_adjust():
+    assert effective_water_adjust(1.0, 0.3) == 1.0
+    assert effective_water_adjust(None, 0.3) == 0.3
+    assert effective_water_adjust(None, None) is None
