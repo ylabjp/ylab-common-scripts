@@ -39,6 +39,10 @@ def steel_test(control: Any, treatments: Any, labels: Any = None) -> pd.DataFram
        rho_ij = sqrt( n_i * n_j / ((n_0+n_i)(n_0+n_j)) )
        この相関を持つ多変量正規分布から max|t| の分布を求めて p 値とする。
        (等サンプルサイズなら rho = 0.5 で Dunnett と同じ構造)
+
+    処理群が 3 つ以上だと scipy はこの分布を乱数で数値積分する。乱数の種を固定してあるので、
+    同じ値からは常に同じ p 値が出る(固定しないと実行ごとに 1e-5 ほど揺れる)。numpy の
+    グローバル乱数は使わない。
     """
     control = np.asarray(control, dtype=float)
     n0 = len(control)
@@ -83,6 +87,7 @@ def steel_test(control: Any, treatments: Any, labels: Any = None) -> pd.DataFram
             cov=R,
             lower_limit=np.full(k, -a),
             allow_singular=True,
+            rng=np.random.default_rng(0),
         )
         pvals.append(float(np.clip(p, 0.0, 1.0)))
 

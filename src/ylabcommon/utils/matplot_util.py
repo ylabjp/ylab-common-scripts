@@ -245,6 +245,10 @@ def standard_bar_for_agg_data(ax: Axes, cond_label: Any, color:list[str], agg_da
 
 
 def generate_stat_text(data_for_stat: Any) -> tuple[str, str]:
+    """使わない。群間比較の規則は ``ylabcommon.stat.group_comparison`` にある。
+
+    呼び出しは無いが、slice-analysis が import しているので、その import が消えるまで残す。
+    """
     out = ""
     p_str = ""
     if len(data_for_stat) == 2:
