@@ -31,6 +31,13 @@ RESULT_SUFFIX = "_mepsc_result.json"
 EVENTS_CSV_SUFFIX = "_mepsc_events.csv"
 #: 集計 (crawl) が探すパターン。
 RESULT_GLOB = "*" + RESULT_SUFFIX
+#: 正の検出 (slice-analysis の ``roicli sepsc``) が書いた結果だけが持つ鍵。こちらと同じ
+#: :data:`RESULT_SUFFIX` の名前に書くので、区別は中身で付ける。
+CANONICAL_KEY = "blanking"
+
+
+class CanonicalResultExists(FileExistsError):
+    """書こうとした名前に、正の検出 (``roicli sepsc``) の結果がある。"""
 
 
 def result_basename(source_file: str) -> str:
@@ -133,6 +140,28 @@ def export_events_csv(path: str | Path, events: list[dict]) -> None:
                              e["included"]])
 
 
+def refuse_canonical_result(session_dir: str | Path, source_file: str) -> None:
+    """その記録に正の検出の結果が既にあれば :class:`CanonicalResultExists` で断る。
+
+    ここの検出は仮で、``roicli sepsc`` が正 (SY 2026-10-04「今の形が正統。少なくとも既存は仮」)。
+    仮の結果で正の結果を消さない。:func:`save_result` が必ず呼ぶ。書かずに訊けるのは、
+    dry-run が書いたときと同じ答えを出せるように。
+
+    JSON として読めないファイルは正の結果とみなさない (slice-analysis の判定と同じ)。
+    """
+    path = result_path_for(session_dir, source_file)
+    if not path.exists():
+        return
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return
+    if isinstance(existing, dict) and CANONICAL_KEY in existing:
+        raise CanonicalResultExists(
+            "%s holds the canonical result written by 'roicli sepsc'; "
+            "this provisional detector does not overwrite it." % path)
+
+
 def save_result(session_dir: str | Path, result: MepscResult,
                 write_csv: bool = True) -> Path:
     """セッションのフォルダへ ``<記録の名前>_mepsc_result.json`` を書く。
@@ -140,8 +169,12 @@ def save_result(session_dir: str | Path, result: MepscResult,
     書いたパスを返す。**別名に書いてから差し替える。** 途中で止まったときに
     壊れた json が最終名で残ると、次の集計がそこで止まる (sorter の ``_df.h5``
     と同じ理由)。
+
+    Raises:
+        CanonicalResultExists: 正の検出の結果が既にある (:func:`refuse_canonical_result`)。
     """
     out_dir = Path(session_dir)
+    refuse_canonical_result(out_dir, result.source_file)
     out_dir.mkdir(parents=True, exist_ok=True)
     base = result_basename(result.source_file)
     out = out_dir / (base + RESULT_SUFFIX)

@@ -30,9 +30,11 @@ from ylabcommon.ephys.event_record import (
     EVENT_CSV_COLUMNS,
     RESULT_GLOB,
     RESULT_SUFFIX,
+    CanonicalResultExists,
     build_result,
     export_events_csv,
     load_result,
+    refuse_canonical_result,
     result_basename,
     result_path_for,
     result_row,
@@ -335,3 +337,44 @@ def test_two_recordings_in_one_cell_do_not_overwrite_each_other(tmp_path):
                      "V-test_260904-001" + RESULT_SUFFIX]
     assert result_basename("V-test_260904-001_df.h5") == "V-test_260904-001"
     assert result_basename("raw.h5") == "raw"        # 取得直後の h5 を直接掛けた場合
+
+
+# ---- 正の結果を上書きしない ----------------------------------------------------------
+
+def _provisional(source_file: str):
+    return build_result([_row(0, 0.1, 20.0)], source_file=source_file,
+                        sampling_rate_khz=SR_KHZ, analysed_seconds=1.0,
+                        params=DetectionParams())
+
+
+def test_a_canonical_result_is_not_overwritten(tmp_path):
+    """slice-analysis の ``roicli sepsc`` が書いた結果 (``blanking`` を持つ) の上に書かない。"""
+    canonical = tmp_path / ("V-test_1" + RESULT_SUFFIX)
+    canonical.write_text(json.dumps({"kind": "mepsc", "blanking": "blanked", "n": 3}),
+                         encoding="utf-8")
+    before = canonical.read_bytes()
+
+    with pytest.raises(CanonicalResultExists, match="roicli sepsc"):
+        save_result(tmp_path, _provisional("V-test_1_df.h5"))
+
+    assert canonical.read_bytes() == before
+    assert [p.name for p in tmp_path.iterdir()] == [canonical.name]   # csv も tmp も残さない
+
+
+def test_a_provisional_result_is_replaced_as_before(tmp_path):
+    """同じ仮の検出をやり直すのは、今までどおり上書きでよい。"""
+    save_result(tmp_path, _provisional("V-test_1_df.h5"))
+    again = save_result(tmp_path, _provisional("V-test_1_df.h5"))
+    assert load_result(again).n_included == 1
+
+
+def test_the_refusal_can_be_asked_before_writing(tmp_path):
+    """dry-run が「書いたら何が起きるか」を言えるように、書かずに訊けること。"""
+    refuse_canonical_result(tmp_path, "V-test_1_df.h5")               # 何も無い
+    save_result(tmp_path, _provisional("V-test_1_df.h5"))
+    refuse_canonical_result(tmp_path, "V-test_1_df.h5")               # 仮の結果
+    (tmp_path / ("V-test_1" + RESULT_SUFFIX)).write_text('{"blanking": "unknown"}',
+                                                        encoding="utf-8")
+    with pytest.raises(CanonicalResultExists):
+        refuse_canonical_result(tmp_path, "V-test_1_df.h5")
+    refuse_canonical_result(tmp_path, "V-test_2_df.h5")               # 別の記録には効かない
