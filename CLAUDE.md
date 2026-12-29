@@ -74,6 +74,24 @@ AI セッションから出た PR の作成者は、そのセッションを回�
 
 正: [ai-principles.md の Fill From Evidence, Never From Helpfulness](https://github.com/ylabjp/general/blob/main/docs/research-guidelines/70-ai/ai-principles.md#fill-from-evidence-never-from-helpfulness)。
 
+## The same meaning lives once, and it lives here (always on)
+
+**This is where it lives.** Two pieces of code in the other repositories whose
+scientific or processing meaning is the same belong here, as one implementation they
+both call (SY, 2026-12-29). So:
+
+* **Do not write the same body twice inside this package either.** `standard_bar` and
+  `standard_bar_for_agg_data` are the same bar, written once per pipeline; that is the
+  state this rule exists to end.
+* **Taking something in is a pull request here first**, then one per caller with its
+  `uv.lock` bumped. A change here reaches behavior-analysis, behavior-config,
+  slice-analysis, slice-controller and histology at once, so say in the pull request
+  which callers it touches.
+* **This repository is public**: no name, host, path or unpublished number goes into it.
+  A thing that cannot be written without one is not general yet.
+
+Normative: [analysis-pipeline.md, The same meaning lives once](https://github.com/ylabjp/general/blob/main/docs/research-guidelines/40-analysis/analysis-pipeline.md#the-same-meaning-lives-once-in-ylabcommon).
+
 ## About this file
 
 **最小構成である。** いまはブランチ運用と、常時適用の規則（根拠の無いところを
