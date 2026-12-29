@@ -41,14 +41,26 @@ KEY_SAMPLING_RATE = "sampling_rate_in_kHz"
 
 
 def _scalar(value: Any) -> Any:
-    """h5 のスカラーを Python の値にする。
+    """h5 の ``param`` の値を Python の値にする。**並びは並びのまま返す。**
 
     h5py は Python の ``str`` を **可変長 UTF-8** で書くので、読み戻すと
     ``np.array`` の dtype は ``object`` (kind ``O``)、``item()`` は ``bytes`` に
     なる。dtype の kind だけを見て ``S`` / ``U`` を判定すると素通りし、後段の
     ``str(...)`` が ``b'mEPSC.ini'`` という文字列を作る (実測)。**値の型で判る。**
+
+    **要素が 2 つ以上あるものに ``item()`` を呼ばない。** slice-controller の
+    ``save_data`` は刺激のパターンを ``ap_trigger_array`` /
+    ``stim_trigger_array`` という**配列**で書く。それを 1 つの値に畳もうとして
+    ``ValueError: can only convert an array of size 1 to a Python scalar`` になり、
+    **記録そのものが開けなくなっていた** —— viewer は空のグラフ、``scli info`` は
+    exit 1。slice-controller の 113 本の ini のうち 96 本がそのパターンを持つ。
+    2026-09-20 から 2026-12-29 まで。パターンを読む側はまだ無いが、読めない記録を
+    作らないために、配列は配列として渡す。
     """
-    item = np.array(value).item()
+    array = np.array(value)
+    if array.size != 1:
+        return array
+    item = array.item()
     if isinstance(item, bytes):
         return item.decode("utf-8", errors="replace")
     return item
