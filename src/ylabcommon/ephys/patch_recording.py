@@ -10,7 +10,7 @@ slice-controller のカメラアプリ (patch-clamp mode) が書き、slice-anal
 
 * **平均だけ** (``raw_saved`` = 偽): テストパルスを N 個ずつ平均した波形
   (``/patch/average``) と、チャンクごとの要約 (``/patch/current_summary``)。
-  **パルスの無い区間は要約しか残らない。** ``train_param_000`` は無い
+  平均に入らない両端の 1 周期未満は要約しか残らない。``train_param_000`` は無い
 * **時系列も** (``raw_saved`` = 真): 電流を **取得直後の h5 と
   同じ** ``train_param_000`` の形で入れる。viewer (``uv run v``) と ``scli info`` と
   :class:`~ylabcommon.ephys.raw_trace.RawRecording` がそのまま開ける
@@ -71,7 +71,7 @@ import numpy as np
 from ylabcommon.ephys.raw_trace import RawRecording
 from ylabcommon.ephys.test_pulse import PulseAverage, PulseMetrics, irms_pa
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 TRAIN_GROUP = "train_param_000"
 PATCH_GROUP = "patch"
 CONFIG_NAME = "patch-clamp-mode"
@@ -81,9 +81,9 @@ WRITING_SUFFIX = ".writing"
 PULSE_COLUMNS = ("onset_idx", "offset_idx", "holding_pa", "delta_i_ss_pa",
                  "delta_i_peak_pa", "r_total_mohm", "charge_fc", "transient_detected",
                  "rs_mohm", "rm_mohm", "cm_pf", "tau_ms", "rs_extrapolated_mohm",
-                 "cm_from_tau_pf", "edge_resolved")
+                 "cm_from_tau_pf")
 PULSE_INT_COLUMNS = ("onset_idx", "offset_idx")
-PULSE_BOOL_COLUMNS = ("transient_detected", "edge_resolved")
+PULSE_BOOL_COLUMNS = ("transient_detected",)
 #: ``/patch/tip`` の列。``frame_index`` は ``/patch/camera`` の行番号。
 TIP_COLUMNS = ("frame_index", "x_px", "y_px", "angle_deg", "confidence")
 CAMERA_COLUMNS = ("frame_perf_s", "frame_unix_s", "frame_count", "frame_hw_ns",
@@ -91,7 +91,7 @@ CAMERA_COLUMNS = ("frame_perf_s", "frame_unix_s", "frame_count", "frame_hw_ns",
 SYNC_COLUMNS = ("chunk_end_perf_s", "chunk_end_sample")
 #: ``/patch/average`` の列。:class:`PulseAverage` のフィールドと同じ名前。
 AVERAGE_COLUMNS = ("start_sample", "end_sample", "n_pulses", "first_onset_idx",
-                   "last_onset_idx", "pulse_samples", "n_edge_resolved", "noise_irms_pa")
+                   "last_onset_idx", "noise_irms_pa")
 AVERAGE_INT_COLUMNS = AVERAGE_COLUMNS[:-1]
 #: ``/patch/current_summary`` の列。``irms_pa`` はチャンク全体の平均からのずれなので、
 #: パルスのあるチャンクではステップも入る (ベースラインの雑音は average の ``noise_irms_pa``)。

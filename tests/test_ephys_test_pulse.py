@@ -1,4 +1,4 @@
-"""seal test (テストパルス) の位置決めと Rs / Rm / Cm の測定。
+"""seal test (テストパルス) の指令・切り出しと Rs / Rm / Cm の測定。
 
 期待値は :func:`simulate_response` の回路の **真値** で、測り方の精度 (フィルタで
 削れたピーク、定常に届かない 50 Hz) が許す幅を見ている。
@@ -8,7 +8,6 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from ylabcommon.ephys import test_pulse
 from ylabcommon.ephys.test_pulse import (
     PHASE_APPROACH,
     PHASE_BATH,
@@ -16,87 +15,86 @@ from ylabcommon.ephys.test_pulse import (
     PHASE_SEALED,
     PHASE_WHOLE_CELL,
     PhaseThresholds,
-    TestPulseParams,
     PulseAverager,
-    TestPulseTracker,
+    PulseSweeps,
+    TestPulseParams,
     analyse_average,
     analyse_pulse,
-    analyse_trace,
+    analyse_sweep,
     classify_phase,
-    fold_profile,
-    locate_pulses,
+    command_period_mv,
     simulate_response,
     summarize,
+    sweep_shape,
 )
 
 FS = 20000.0
 P20 = TestPulseParams(delta_v_mv=5.0, frequency_hz=20.0)
+ONSET = 251      # 指令は 250 標本目で上がり、電流には 1 標本遅れて出る
 
 
-def _whole_cell(duration_s=1.0, phase=0.37, noise=3.0, params=P20, **kw):
+def _whole_cell(duration_s=1.0, noise=3.0, params=P20, first_onset=ONSET, **kw):
     kw.setdefault("rs_mohm", 20.0)
     kw.setdefault("rm_mohm", 200.0)
     kw.setdefault("cm_pf", 100.0)
     kw.setdefault("holding_pa", -50.0)
     return simulate_response(FS, duration_s, params, noise_pa=noise, filter_tau_ms=0.05,
-                             phase=phase, **kw)
+                             first_onset=first_onset, **kw)
 
 
-# --- 位置決め ------------------------------------------------------------------
-
-def test_locate_finds_every_pulse_at_the_right_phase():
-    y = _whole_cell()
-    w = locate_pulses(y, FS, P20)
-    assert len(w) == 20                     # 1 s @ 20 Hz
-    # phase 0.37 x 1000 標本 = 370 から 1000 ごと
-    np.testing.assert_array_equal(w.onsets, 370 + 1000 * np.arange(20))
-    assert w.measured_period_ms == pytest.approx(50.0, abs=0.1)
-    assert w.edge_resolved.all()
+def _sweeps(y, params=P20, first_onset=ONSET, chunk=5000):
+    cutter = PulseSweeps(FS, params, first_onset)
+    return [s for i in range(0, y.shape[0], chunk) for s in cutter.feed(y[i:i + chunk])]
 
 
-def test_locate_returns_nothing_on_noise():
+def _measure(y, params=P20, first_onset=ONSET):
+    return [analyse_sweep(s, FS, params) for s in _sweeps(y, params, first_onset)]
+
+
+# --- 指令と切り出し --------------------------------------------------------------
+
+def test_the_command_is_one_period_with_the_step_where_the_sweep_expects_it():
+    wave = command_period_mv(FS, P20)
+    assert wave.shape == (1000,)
+    assert np.flatnonzero(wave).tolist() == list(range(250, 750))
+    assert set(wave[250:750]) == {5.0}
+    assert sweep_shape(FS, P20) == (250, 750)
+    # 割り切れない周波数でも、繰り返せる整数標本の 1 周期になる
+    odd = TestPulseParams(delta_v_mv=-5.0, frequency_hz=30.0)
+    assert command_period_mv(FS, odd).shape == (667,) and command_period_mv(FS, odd).min() == -5.0
+
+
+def test_a_zero_step_or_an_impossible_frequency_is_refused():
+    with pytest.raises(ValueError, match="delta_v_mv"):
+        command_period_mv(FS, TestPulseParams(delta_v_mv=0.0, frequency_hz=20.0))
+    for hz in (0.0, -20.0, 500.0, 10000.0):
+        with pytest.raises(ValueError, match="frequency_hz"):
+            command_period_mv(FS, TestPulseParams(delta_v_mv=5.0, frequency_hz=hz))
+    with pytest.raises(ValueError, match="first_onset"):
+        PulseSweeps(FS, P20, 249)
+
+
+@pytest.mark.parametrize("chunk", [170, 1000, 5000, 5001, 40000])
+def test_sweeps_tile_the_trace_whatever_the_chunk_size(chunk):
+    y = _whole_cell(duration_s=2.0)
+    sweeps = _sweeps(y, chunk=chunk)
+    assert [s.onset_idx for s in sweeps] == [ONSET + 1000 * k for k in range(39)]
+    np.testing.assert_array_equal(np.concatenate([s.wave_pa for s in sweeps]), y[1:39001])
+
+
+def test_positions_do_not_depend_on_what_the_current_looks_like():
+    """雑音だけでも、位置は指令のとおり。波形から探していない。"""
     y = np.random.default_rng(1).normal(0.0, 3.0, 20000)
-    w = locate_pulses(y, FS, P20)
-    assert len(w) == 0
-    assert w.step_snr < P20.min_step_snr
-
-
-def test_locate_works_on_a_giga_seal_step_of_a_few_pa():
-    """seal 中のステップ (5 mV / 1.5 GΩ = 3.3 pA) は 1 標本では雑音に埋もれるが、
-    折り畳めば位相が取れる。立ち上がりは微分では見えないので周期は測れない。"""
-    y = simulate_response(FS, 1.0, P20, rs_mohm=0.0, rm_mohm=1500.0, cm_pf=0.0,
-                          holding_pa=-60.0, noise_pa=3.0, phase=0.2)
-    w = locate_pulses(y, FS, P20)
-    assert len(w) == 20
-    assert np.abs(w.onsets - (200 + 1000 * np.arange(20))).max() <= 3
-    assert w.measured_period_ms is None
-    assert not w.edge_resolved.any()
-
-
-def test_locate_refuses_a_zero_step_and_a_negative_frequency():
-    y = _whole_cell()
-    with pytest.raises(ValueError):
-        locate_pulses(y, FS, TestPulseParams(delta_v_mv=0.0, frequency_hz=20.0))
-    with pytest.raises(ValueError):
-        locate_pulses(y, FS, TestPulseParams(delta_v_mv=5.0, frequency_hz=0.0))
-
-
-def test_fold_profile_keeps_the_square_shape():
-    y = simulate_response(FS, 0.5, P20, rs_mohm=10.0, rm_mohm=0.0, cm_pf=0.0, phase=0.0)
-    profile, counts = fold_profile(y, FS, 20.0)
-    assert profile.shape == (1000,)
-    assert counts.min() == 10
-    assert profile[:500].mean() == pytest.approx(500.0, abs=1e-6)   # 5 mV / 10 MΩ
-    assert profile[500:].mean() == pytest.approx(0.0, abs=1e-6)
+    assert [s.onset_idx for s in _sweeps(y)] == [ONSET + 1000 * k for k in range(19)]
 
 
 # --- 測定 ----------------------------------------------------------------------
 
 def test_whole_cell_values_match_the_circuit():
     y = _whole_cell()
-    metrics, _ = analyse_trace(y, FS, P20)
-    s = summarize(metrics)
-    assert s["n_pulses"] == 20
+    metrics = _measure(y)
+    s = summarize(metrics, P20)
+    assert s["n_pulses"] == 19
     assert s["holding_pa"] == pytest.approx(-50.0, abs=1.0)
     assert s["r_total_mohm"] == pytest.approx(220.0, rel=0.03)
     # 生のピークはフィルタで削れるので Rs は少し大きく出る (手順書の定義のまま)。
@@ -113,13 +111,11 @@ def test_whole_cell_values_match_the_circuit():
 
 def test_negative_step_and_50_hz_are_handled():
     p = TestPulseParams(delta_v_mv=-5.0, frequency_hz=50.0)
-    y = simulate_response(FS, 1.0, p, noise_pa=3.0, filter_tau_ms=0.05, phase=0.1,
+    y = simulate_response(FS, 1.0, p, noise_pa=3.0, filter_tau_ms=0.05, first_onset=101,
                           rs_mohm=30.0, rm_mohm=400.0, cm_pf=60.0, holding_pa=-50.0)
-    metrics, w = analyse_trace(y, FS, p)
-    # 50 発のうち最初の 1 発は、ベースライン (直前の半周期) が配列の外なので測らない。
-    assert len(w) == 50 and len(metrics) == 49
-    assert w.measured_period_ms == pytest.approx(20.0, abs=0.1)
-    s = summarize(metrics)
+    metrics = _measure(y, p, 101)
+    assert len(metrics) == 49
+    s = summarize(metrics, p)
     assert s["holding_pa"] == pytest.approx(-50.0, abs=2.0)
     assert s["cm_pf"] == pytest.approx(60.0, rel=0.08)
     assert s["rs_extrapolated_mohm"] == pytest.approx(30.0, rel=0.08)
@@ -131,37 +127,47 @@ def test_negative_step_and_50_hz_are_handled():
 def test_bath_and_seal_report_no_rs_or_cm():
     """過渡の無い応答に Rs と Cm は無い。雑音の最大値から作った数字を出さない。"""
     bath = simulate_response(FS, 1.0, P20, rs_mohm=6.5, rm_mohm=0.0, cm_pf=0.0,
-                             noise_pa=3.0, phase=0.5)
-    metrics, _ = analyse_trace(bath, FS, P20)
-    s = summarize(metrics)
+                             noise_pa=3.0, first_onset=ONSET)
+    metrics = _measure(bath)
+    s = summarize(metrics, P20)
     assert s["r_total_mohm"] == pytest.approx(6.5, rel=0.02)
     assert s["rs_mohm"] is None and s["cm_pf"] is None and s["tau_ms"] is None
     assert not any(m.transient_detected for m in metrics)
     assert classify_phase(s) == PHASE_BATH
 
     seal = simulate_response(FS, 1.0, P20, rs_mohm=0.0, rm_mohm=1500.0, cm_pf=0.0,
-                             holding_pa=-60.0, noise_pa=3.0, phase=0.2)
-    metrics, _ = analyse_trace(seal, FS, P20)
-    s = summarize(metrics)
+                             holding_pa=-60.0, noise_pa=3.0, first_onset=ONSET)
+    metrics = _measure(seal)
+    s = summarize(metrics, P20)
     assert s["r_total_mohm"] == pytest.approx(1500.0, rel=0.15)
     assert s["holding_pa"] == pytest.approx(-60.0, abs=1.0)
     assert s["rs_mohm"] is None
     assert classify_phase(s) == PHASE_SEALED
 
 
-def test_wrong_sign_setting_gives_no_pulse_metrics():
-    """符号が逆の設定では ΔI が負になる。符号を黙って直さず、そのパルスは測らない。"""
-    y = simulate_response(FS, 0.5, P20, rs_mohm=10.0, rm_mohm=0.0, cm_pf=0.0, phase=0.0)
-    wrong = TestPulseParams(delta_v_mv=-5.0, frequency_hz=20.0)
-    # 対称な方形波では、位置決めは符号に合わせて半周期を選び直してしまう (どちらの
-    # 半周期も「ステップ」である) ので、ここでは **本来のパルスの窓** y[1000:1500]
-    # (電流が高い側) を逆符号で測り、None になることを直接見る。
-    assert analyse_pulse(y, FS, 1000, 1500, P20) is not None
-    assert analyse_pulse(y, FS, 1000, 1500, wrong) is None
+def test_a_step_against_the_command_has_no_resistance():
+    """指令と逆向きの電流 (配線・モードの間違い) から抵抗を作らない。符号も直さない。"""
+    y = simulate_response(FS, 0.5, P20, rs_mohm=10.0, rm_mohm=0.0, cm_pf=0.0,
+                          first_onset=ONSET)
+    m = analyse_pulse(-y, FS, 1251, 1751, P20)
+    assert m.r_total_mohm is None and m.rs_mohm is None
+    assert m.delta_i_ss_pa == pytest.approx(-500.0)
+    assert classify_phase(summarize([m], P20)) == PHASE_NONE
+
+
+def test_a_seal_lost_in_the_noise_is_not_biased_to_a_low_resistance():
+    """20 GΩ (0.25 pA) では 1 つずつの変化が負にもなる。捨てずに中央値を取る。"""
+    y = simulate_response(FS, 200.0, P20, rs_mohm=0.0, rm_mohm=20000.0, cm_pf=0.0,
+                          noise_pa=4.0, first_onset=ONSET)
+    metrics = _measure(y)
+    positive = [m.r_total_mohm for m in metrics if m.r_total_mohm is not None]
+    assert len(positive) < 0.9 * len(metrics)
+    assert np.median(positive) < 14000.0                       # 捨てると小さく出る
+    assert summarize(metrics, P20)["r_total_mohm"] == pytest.approx(20000.0, rel=0.1)
 
 
 def test_summary_of_nothing_is_none_not_zero():
-    s = summarize([])
+    s = summarize([], P20)
     assert s["n_pulses"] == 0
     assert s["r_total_mohm"] is None
     assert classify_phase(s) == PHASE_NONE
@@ -174,132 +180,32 @@ def test_phase_thresholds_come_from_the_manual_where_they_exist():
     assert classify_phase({"n_pulses": 5, "r_total_mohm": 120.0, "cm_pf": None}) == PHASE_APPROACH
 
 
-# --- チャンクで渡す (リアルタイム) ----------------------------------------------
+# --- 平均 ------------------------------------------------------------------------
 
-def test_tracker_counts_each_pulse_once_across_chunk_boundaries():
-    y = _whole_cell(duration_s=2.0)
-    tracker = TestPulseTracker(FS, P20)
-    got = []
-    for c in range(8):                      # 250 ms ずつ (取得側の REFRESH と同じ)
-        got += tracker.feed(y[c * 5000:(c + 1) * 5000])
-    assert tracker.samples_seen == 40000
-    onsets = [m.onset_idx for m in got]
-    assert onsets == sorted(set(onsets))
-    assert onsets == [370 + 1000 * k for k in range(40)]
-    assert summarize(got)["cm_pf"] == pytest.approx(100.0, rel=0.05)
+def _averages(y, n):
+    averager = PulseAverager(FS, P20, n)
+    sweeps = _sweeps(y)
+    return sweeps, averager.feed(sweeps) + averager.finish()
 
 
-def _chunks_with_pulses(y, params=P20):
-    tracker = TestPulseTracker(FS, params)
-    return [bool(tracker.feed(y[i:i + 5000])) for i in range(0, y.shape[0], 5000)]
-
-
-def _seal(g_ohm, seconds, seed, noise_pa=4.0):
-    """膜の容量の無い、小さいステップだけの波形 (5 mV)。"""
-    t = np.arange(int(seconds * FS)) + 333
-    step = 5.0 / g_ohm * ((t % 1000) < 500)
-    return np.random.default_rng(seed).normal(-10.0, noise_pa, t.shape[0]) + step
-
-
-def test_noise_is_rarely_taken_for_a_pulse(monkeypatch):
-    """1 つのチャンクだけで決めると 0.5 % が通る。前のチャンクと位相を照らして減らす。"""
-    y = np.random.default_rng(120).normal(-60.0, 4.0, 5000 * 4000)
-    with_history = sum(_chunks_with_pulses(y))
-    monkeypatch.setattr(test_pulse, "CONFIDENT_STEP_SNR", 0.0)
-    alone = sum(_chunks_with_pulses(y))
-    assert alone >= 10                                  # 模擬が、照らす前の誤りを含んでいる
-    assert with_history <= alone / 5
-
-
-def test_a_10_gohm_seal_is_still_followed(monkeypatch):
-    y = _seal(10.0, 100.0, seed=5)
-    kept = sum(_chunks_with_pulses(y))
-    monkeypatch.setattr(test_pulse, "CONFIDENT_STEP_SNR", 0.0)
-    assert kept >= 0.95 * sum(_chunks_with_pulses(y)) > 200
-
-
-def test_a_step_that_starts_small_is_returned_after_a_second():
-    y = np.concatenate([np.random.default_rng(3).normal(-10.0, 1.0, 20000),
-                        _seal(1.0, 1.0, seed=4, noise_pa=1.0)])
-    assert all(_chunks_with_pulses(y)[5:])              # はっきりしたステップは待たない
-    late = _chunks_with_pulses(_seal(8.0, 5.0, seed=6))
-    assert sum(late[4:]) >= 12
-
-
-def test_tracker_is_silent_before_the_test_pulse_starts():
-    tracker = TestPulseTracker(FS, P20)
-    quiet = np.random.default_rng(2).normal(-50.0, 3.0, 5000)
-    assert tracker.feed(quiet) == []
-    assert tracker.feed(quiet) == []
-    y = _whole_cell(duration_s=0.5)
-    got = tracker.feed(y[:5000]) + tracker.feed(y[5000:])
-    assert len(got) == 10
-    assert all(m.onset_idx >= 10000 for m in got)
-
-
-# --- 取りこぼしと平均 --------------------------------------------------------
-
-@pytest.mark.parametrize("phase", np.arange(0.0, 1.0, 0.05))
-def test_tracker_measures_the_pulses_that_end_in_the_next_chunk(phase):
-    """どの位相でも、チャンクの境目にかかったパルスを落とさず、二重にも数えない。"""
-    y = _whole_cell(duration_s=5.0, phase=float(phase))
-    tracker = TestPulseTracker(FS, P20)
-    onsets = [m.onset_idx for c in range(20) for m in tracker.feed(y[c * 5000:(c + 1) * 5000])]
-    assert 98 <= len(onsets) <= 100          # 100 周期。両端は左右が欠けると測れない
-    assert np.all(np.abs(np.diff(onsets) - 1000) <= 12)
-
-
-def _averages(y, n, chunk=5000):
-    tracker, averager = TestPulseTracker(FS, P20), PulseAverager(FS, P20, n)
-    pulses, out = [], []
-    for lo in range(0, y.shape[0], chunk):
-        got = tracker.feed(y[lo:lo + chunk])
-        pulses += got
-        out += averager.feed(y[lo:lo + chunk], got)
-    return pulses, out + averager.finish()
-
-
-@pytest.mark.parametrize("phase", [0.0, 0.3, 0.7, 0.95])
-def test_every_pulse_goes_into_one_average(phase):
-    y = _whole_cell(duration_s=5.0, phase=phase)
-    pulses, averages = _averages(y, 5)
-    # 端の 1 つは、1 周期ぶんが揃わなければ入らない
-    assert len(pulses) - 2 <= sum(a.n_pulses for a in averages) <= len(pulses)
-    assert [a.n_pulses for a in averages[:-1]] == [5] * (len(averages) - 1)
+def test_every_pulse_goes_into_one_average_without_gaps():
+    y = _whole_cell(duration_s=5.0)
+    sweeps, averages = _averages(y, 5)
+    assert [a.n_pulses for a in averages] == [5] * 19 + [4]
     for a, b in zip(averages, averages[1:]):
-        assert abs(b.start_sample - a.end_sample) <= 12        # 隙間なく続く
+        assert b.start_sample == a.end_sample
     a = averages[3]
-    cut = [y[o - 250:o + 750] for o in (p.onset_idx for p in pulses)
-           if a.first_onset_idx <= o <= a.last_onset_idx]
-    np.testing.assert_allclose(a.wave_pa, np.mean(cut, axis=0))
+    assert (a.start_sample, a.end_sample) == (15001, 20001)
+    np.testing.assert_allclose(a.wave_pa, y[15001:20001].reshape(5, 1000).mean(axis=0))
     m = analyse_average(a, FS, P20)
-    assert m.onset_idx == a.first_onset_idx
+    assert m.onset_idx == a.first_onset_idx == 15251
     assert m.r_total_mohm == pytest.approx(220.0, rel=0.03)
     assert m.cm_pf == pytest.approx(100.0, rel=0.05)
 
 
-def test_an_average_does_not_span_a_break_in_the_pulses():
-    on = _whole_cell(duration_s=1.0)
-    quiet = np.random.default_rng(3).normal(-50.0, 3.0, 20000)
-    _, averages = _averages(np.concatenate([on, quiet, on]), 200)
-    # 途切れで閉じる (設定の 200 個を待たない)。境目はチャンク 1 つの粗さで決まる
-    assert len(averages) == 2
-    assert averages[0].end_sample <= 20000 + 5000 + 1000
-    assert averages[1].start_sample >= 40000 - 5000 - 1000
-
-
-def test_a_missed_pulse_does_not_close_the_average():
-    y = _whole_cell(duration_s=2.0)
-    pulses, _ = analyse_trace(y, FS, P20)
-    averager = PulseAverager(FS, P20, 10)
-    averages = averager.feed(y, [p for i, p in enumerate(pulses) if i not in (4, 5)])
-    assert [a.n_pulses for a in averages] == [10, 10, 10]
-    assert averages[0].last_onset_idx - averages[0].first_onset_idx == 11 * 1000
-
-
 def test_the_average_keeps_the_noise_of_the_single_pulses():
     y = simulate_response(FS, 4.0, P20, rs_mohm=20.0, rm_mohm=200.0, cm_pf=100.0,
-                          noise_pa=4.0, phase=0.3)
+                          noise_pa=4.0, first_onset=ONSET)
     _, averages = _averages(y, 20)
     assert averages[0].noise_irms_pa == pytest.approx(4.0, rel=0.05)
     assert np.std(averages[0].wave_pa[110:240]) < 1.5
