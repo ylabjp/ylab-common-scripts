@@ -20,7 +20,8 @@ from ylabcommon.ephys.recording import describe, list_groups, open_recording
 from ylabcommon.ephys.test_pulse import (
     TestPulseParams,
     PulseAverager,
-    TestPulseTracker,
+    PulseSweeps,
+    analyse_sweep,
     simulate_response,
     sweep_shape,
 )
@@ -31,19 +32,19 @@ FS = 20000.0
 def _write_session(path, n_chunks=4, with_video=True):
     params = TestPulseParams(delta_v_mv=5.0, frequency_hz=20.0)
     y = simulate_response(FS, 0.25 * n_chunks, params, rs_mohm=20.0, rm_mohm=200.0,
-                          cm_pf=100.0, holding_pa=-50.0, noise_pa=2.0, phase=0.3)
+                          cm_pf=100.0, holding_pa=-50.0, noise_pa=2.0, first_onset=251)
     attrs = {"camera_id": "EMU0", "fps": 20, "width": 64, "height": 48, "bit_depth": 12,
              "test_pulse_mv": 5.0, "test_pulse_hz": 20.0, "stem": "cell01",
              "video_file": "x.avi" if with_video else "",
              "test_pulse_params": params.as_record()}
     w = PatchSessionWriter(path, FS, 1000.0, attrs=attrs)
     w.set_sync_origin(ai_start_perf_s=100.0, ai_start_unix_s=1.7e9)
-    tracker = TestPulseTracker(FS, params)
+    sweeps = PulseSweeps(FS, params, 251)
     frame_index = 0
     for c in range(n_chunks):
         chunk = y[c * 5000:(c + 1) * 5000]
         w.append_current(chunk, chunk_end_perf_s=100.0 + 0.25 * (c + 1))
-        w.append_pulses(tracker.feed(chunk))
+        w.append_pulses([analyse_sweep(s, FS, params) for s in sweeps.feed(chunk)])
         for k in range(5):                      # 20 fps -> 5 frames per 250 ms
             t = 100.0 + 0.25 * c + 0.05 * k
             idx = w.append_frame(perf_s=t, unix_s=1.7e9 + (t - 100.0),
@@ -85,7 +86,7 @@ def test_round_trip(tmp_path):
     # seal test の表
     assert set(PULSE_COLUMNS) <= set(rec.test_pulse)
     n_pulses = rec.test_pulse["onset_idx"].shape[0]
-    assert n_pulses == 20                          # 1 s @ 20 Hz
+    assert n_pulses == 19                 # 1 s @ 20 Hz。最後の 1 周期は揃わない
     assert rec.test_pulse["transient_detected"].dtype == np.uint8
     assert np.all(rec.test_pulse["transient_detected"] == 1)
     assert np.median(rec.test_pulse["cm_pf"]) == pytest.approx(100.0, rel=0.06)
@@ -96,7 +97,7 @@ def test_round_trip(tmp_path):
                            "note": "light positive pressure"}]
     assert rec.target_cell == {"x_px": 30.0, "y_px": 25.0, "perf_s": 100.1}
     d = rec.describe()
-    assert d["n_pulses"] == 20 and d["n_frames"] == 20 and d["n_tip_estimates"] == 20
+    assert d["n_pulses"] == 19 and d["n_frames"] == 20 and d["n_tip_estimates"] == 20
     assert d["frame_interval_ms_median"] == pytest.approx(50.0)
     assert d["video_present"] is False
 
@@ -150,22 +151,20 @@ def test_is_patch_file_and_refusals(tmp_path):
 # --- 平均だけの記録 -----------------------------------------------------------
 
 def _write_averages(path, raw=False):
-    """1 s のパルス、1 s の無音、1 s のパルス。20 fps。"""
+    """3 s、20 fps。平均は 1 s 目から後ろだけ (どの平均にも入らない時刻を作る)。"""
     params = TestPulseParams(delta_v_mv=5.0, frequency_hz=20.0)
-    on = simulate_response(FS, 1.0, params, rs_mohm=20.0, rm_mohm=200.0, cm_pf=100.0,
-                           holding_pa=-50.0, noise_pa=2.0, phase=0.3)
-    quiet = np.random.default_rng(1).normal(-50.0, 2.0, 20000)
-    y = np.concatenate([on, quiet, on])
+    y = simulate_response(FS, 3.0, params, rs_mohm=20.0, rm_mohm=200.0, cm_pf=100.0,
+                          holding_pa=-50.0, noise_pa=2.0, first_onset=251)
     w = PatchSessionWriter(path, FS, 1000.0, store_raw=raw)
     w.set_sync_origin(100.0, 1.7e9)
-    tracker, averager = TestPulseTracker(FS, params), PulseAverager(FS, params, 5)
+    sweeps, averager = PulseSweeps(FS, params, 251), PulseAverager(FS, params, 5)
     w.set_averaging(sweep_shape(FS, params)[0], averager.n_pulses)
     for c in range(12):
         chunk = y[c * 5000:(c + 1) * 5000]
-        pulses = tracker.feed(chunk)
+        ready = sweeps.feed(chunk)
         w.append_current(chunk, 100.25 + 0.25 * c)
-        w.append_pulses(pulses)
-        w.append_averages(averager.feed(chunk, pulses))
+        w.append_pulses([analyse_sweep(s, FS, params) for s in ready])
+        w.append_averages(averager.feed([s for s in ready if s.onset_idx > 20000]))
         for k in range(5):
             w.append_frame(100.0 + 0.25 * c + 0.05 * k, 0.0, 1, None, c * 5 + k)
     w.append_averages(averager.finish())
@@ -193,9 +192,9 @@ def test_averages_replace_the_time_series_and_map_to_the_video(tmp_path):
         inside = [i for i, a in enumerate(rec.averages)
                   if a.start_sample <= samples[frame] < a.end_sample]
         assert inside == ([] if k < 0 else [k])
-    assert np.all(at[23:39] == -1)                     # 無音の間はどの平均でもない
+    assert np.all(at[:20] == -1) and at[25] >= 0       # 平均の前はどの平均でもない
     assert rec.frames_of_average(1).shape[0] == 5      # 250 ms に 20 fps
-    # 無音の区間も要約は残る
+    # 平均に入らない区間も要約は残る
     s = rec.current_summary
     assert s["start_sample"].shape[0] == 12
     np.testing.assert_allclose(s["mean_pa"][5], y[25000:30000].mean(), atol=1e-3)
@@ -232,12 +231,12 @@ def test_tables_alone_are_enough_to_reach_one_waveform(tmp_path):
     rec = PatchRecording.open(path, waveforms=False)
     assert rec.current_pa is None and rec.average_waves is None and rec.raw_saved
     assert rec.n_samples == 60000 and rec.n_averages == whole.n_averages
-    k = rec.average_at_sample(7000)
+    k = rec.average_at_sample(27000)
     one = rec.average(k)
-    assert one.start_sample <= 7000 < one.end_sample
+    assert one.start_sample <= 27000 < one.end_sample
     np.testing.assert_array_equal(one.wave_pa, whole.averages[k].wave_pa)
     assert one.n_pulses == whole.averages[k].n_pulses
-    assert rec.average_at_sample(30000) is None         # パルスの無い区間
+    assert rec.average_at_sample(7000) is None          # どの平均にも入らない
     with pytest.raises(IndexError):
         rec.average(rec.n_averages)
     # 時間軸は立ち上がりが 0
