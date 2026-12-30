@@ -62,6 +62,7 @@ slice-analysis の ``utils/test_pulse.py`` は **波形からは探さない** (
 """
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
@@ -504,6 +505,16 @@ def analyse_trace(y: np.ndarray, fs_hz: float, params: TestPulseParams,
     return out, windows
 
 
+#: ステップの SNR がこれ以上なら、そのチャンクだけでパルスと認める。``min_step_snr`` から
+#: ここまでは雑音でも出る (白色雑音の模擬で 250 ms の 0.5 %) ので、前のチャンクと位相を照らす。
+CONFIDENT_STEP_SNR = 8.0
+#: 照らす前のチャンクの数、位相が揃ったとみなす差 (周期に対する割合)、揃っているべき数。
+#: 値は実装者の既定。模擬で、雑音の取り違えと 10 GΩ の見落としを比べて決めた。
+PHASE_HISTORY_CHUNKS = 8
+PHASE_TOLERANCE = 0.08
+PHASE_AGREEMENTS = 4
+
+
 class TestPulseTracker:
     """チャンクを順に渡して、新しく入ったパルスの測定だけを受け取る (リアルタイム用)。
 
@@ -511,6 +522,11 @@ class TestPulseTracker:
     返すのは **まだ返していない** パルスだけ (二重に数えない)。立ち上がりが前のチャンクに
     あっても、終わりがこのチャンクに入って初めて測れたものはここで返す。
     添字は記録の先頭からの絶対位置で、いつも昇順。
+
+    **小さいステップは、前のチャンクと位相が揃うときだけ返す。** 本物のパルスは同じ周期で
+    続くが、雑音の山の位置はチャンクごとに変わる。前のチャンクは、パルスと認めなかったものも
+    数える。代わりに、小さいステップ (数 GΩ 以上) で始まったパルスは、位相が
+    :data:`PHASE_AGREEMENTS` チャンクぶん溜まるまで返らない。
     """
 
     __test__ = False
@@ -523,6 +539,7 @@ class TestPulseTracker:
         self.__next_abs = 0      # 次のチャンクの先頭の絶対位置
         self.__period = self.fs_hz / params.frequency_hz
         self.__last_onset: int | None = None     # 最後に返したパルスの立ち上がり
+        self.__phases: deque[float] = deque(maxlen=PHASE_HISTORY_CHUNKS)
         self.last_windows: PulseWindows | None = None
 
     @property
@@ -536,6 +553,11 @@ class TestPulseTracker:
         y = np.concatenate([self.__carry, chunk])
         y_start = self.__carry_start
         metrics, windows = analyse_trace(y, self.fs_hz, self.params, index_offset=y_start)
+        if not self.__in_step(windows, y_start):
+            # 測れた周期は残す: 設定の周波数と合わないことを画面が警告するのに使う
+            metrics, windows = [], replace(
+                windows, onsets=windows.onsets[:0], offsets=windows.offsets[:0],
+                edge_resolved=windows.edge_resolved[:0])
         self.last_windows = windows
         # 立ち上がりは雑音で数標本ずれて出直すので、返したかどうかは半周期の幅で見る
         after = (-np.inf if self.__last_onset is None
@@ -556,6 +578,14 @@ class TestPulseTracker:
             self.__carry = y
             self.__carry_start = y_start
         return fresh
+
+    def __in_step(self, windows: PulseWindows, y_start: int) -> bool:
+        """このチャンクのステップをパルスと認めるか。位相は次のチャンクのために覚える。"""
+        phase = (y_start / self.__period + windows.phase) % 1.0
+        near = sum(abs((phase - p + 0.5) % 1.0 - 0.5) < PHASE_TOLERANCE for p in self.__phases)
+        if windows.step_snr != 0.0:              # 0 は、短すぎるなどで位相を測っていない
+            self.__phases.append(phase)
+        return windows.step_snr >= CONFIDENT_STEP_SNR or near >= PHASE_AGREEMENTS
 
 
 # ------------------------------------------------------------------ average

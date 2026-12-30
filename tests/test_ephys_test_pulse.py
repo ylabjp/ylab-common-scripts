@@ -8,6 +8,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from ylabcommon.ephys import test_pulse
 from ylabcommon.ephys.test_pulse import (
     PHASE_APPROACH,
     PHASE_BATH,
@@ -186,6 +187,43 @@ def test_tracker_counts_each_pulse_once_across_chunk_boundaries():
     assert onsets == sorted(set(onsets))
     assert onsets == [370 + 1000 * k for k in range(40)]
     assert summarize(got)["cm_pf"] == pytest.approx(100.0, rel=0.05)
+
+
+def _chunks_with_pulses(y, params=P20):
+    tracker = TestPulseTracker(FS, params)
+    return [bool(tracker.feed(y[i:i + 5000])) for i in range(0, y.shape[0], 5000)]
+
+
+def _seal(g_ohm, seconds, seed, noise_pa=4.0):
+    """膜の容量の無い、小さいステップだけの波形 (5 mV)。"""
+    t = np.arange(int(seconds * FS)) + 333
+    step = 5.0 / g_ohm * ((t % 1000) < 500)
+    return np.random.default_rng(seed).normal(-10.0, noise_pa, t.shape[0]) + step
+
+
+def test_noise_is_rarely_taken_for_a_pulse(monkeypatch):
+    """1 つのチャンクだけで決めると 0.5 % が通る。前のチャンクと位相を照らして減らす。"""
+    y = np.random.default_rng(120).normal(-60.0, 4.0, 5000 * 4000)
+    with_history = sum(_chunks_with_pulses(y))
+    monkeypatch.setattr(test_pulse, "CONFIDENT_STEP_SNR", 0.0)
+    alone = sum(_chunks_with_pulses(y))
+    assert alone >= 10                                  # 模擬が、照らす前の誤りを含んでいる
+    assert with_history <= alone / 5
+
+
+def test_a_10_gohm_seal_is_still_followed(monkeypatch):
+    y = _seal(10.0, 100.0, seed=5)
+    kept = sum(_chunks_with_pulses(y))
+    monkeypatch.setattr(test_pulse, "CONFIDENT_STEP_SNR", 0.0)
+    assert kept >= 0.95 * sum(_chunks_with_pulses(y)) > 200
+
+
+def test_a_step_that_starts_small_is_returned_after_a_second():
+    y = np.concatenate([np.random.default_rng(3).normal(-10.0, 1.0, 20000),
+                        _seal(1.0, 1.0, seed=4, noise_pa=1.0)])
+    assert all(_chunks_with_pulses(y)[5:])              # はっきりしたステップは待たない
+    late = _chunks_with_pulses(_seal(8.0, 5.0, seed=6))
+    assert sum(late[4:]) >= 12
 
 
 def test_tracker_is_silent_before_the_test_pulse_starts():
