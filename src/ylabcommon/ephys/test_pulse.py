@@ -62,7 +62,8 @@ slice-analysis の ``utils/test_pulse.py`` は **波形からは探さない** (
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -204,6 +205,30 @@ def _robust_sd(x: np.ndarray) -> float:
 
 def _samples(ms: float, fs_hz: float) -> int:
     return int(round(ms * 1e-3 * fs_hz))
+
+
+def baseline_window(onset: int, offset: int, fs_hz: float,
+                    params: TestPulseParams) -> tuple[int, int]:
+    """パルスの直前の **ベースライン** の区間 ``[lo, hi)``。holding と雑音を測るところ。"""
+    win = max(int(round((offset - onset) * params.window_fraction)), 2)
+    return onset - win, onset - max(_samples(params.guard_ms, fs_hz), 1)
+
+
+def irms_pa(y: np.ndarray) -> float | None:
+    """雑音の大きさ Irms = 平均からのずれの二乗平均平方根。2 点に満たなければ ``None``。"""
+    return float(np.std(y)) if y.shape[0] >= 2 else None
+
+
+#: 1 周期ぶんの波形を切り出すとき、立ち上がりの前に入れる時間 (周期に対する割合)。
+#: ベースラインの区間 (半周期の ``window_fraction``) が入る長さ。
+SWEEP_PRE_FRACTION = 0.25
+
+
+def sweep_shape(fs_hz: float, params: TestPulseParams) -> tuple[int, int]:
+    """平均に使う 1 周期ぶんの波形の、立ち上がりの ``(前, 後)`` の標本数。"""
+    period = max(int(round(fs_hz / params.frequency_hz)), 4)
+    pre = int(round(period * SWEEP_PRE_FRACTION))
+    return pre, period - pre
 
 
 def fold_profile(y: np.ndarray, fs_hz: float, frequency_hz: float,
@@ -359,7 +384,7 @@ def analyse_pulse(y: np.ndarray, fs_hz: float, onset: int, offset: int,
     length = int(offset - onset)
     guard = max(_samples(params.guard_ms, fs_hz), 1)
     win = max(int(round(length * params.window_fraction)), 2)
-    base_lo, base_hi = onset - win, onset - guard
+    base_lo, base_hi = baseline_window(onset, offset, fs_hz, params)
     ss_lo, ss_hi = offset - win, offset - guard
     if base_lo < 0 or base_hi <= base_lo or ss_hi <= ss_lo or offset > y.shape[0]:
         return None
@@ -483,8 +508,9 @@ class TestPulseTracker:
     """チャンクを順に渡して、新しく入ったパルスの測定だけを受け取る (リアルタイム用)。
 
     直前のチャンクの末尾を 1 周期ぶん繋いで掛けるので、境界を跨いだパルスも測れる。
-    返すのは **立ち上がりが新しいチャンクの中にある** パルスだけ (二重に数えない)。
-    添字は記録の先頭からの絶対位置。
+    返すのは **まだ返していない** パルスだけ (二重に数えない)。立ち上がりが前のチャンクに
+    あっても、終わりがこのチャンクに入って初めて測れたものはここで返す。
+    添字は記録の先頭からの絶対位置で、いつも昇順。
     """
 
     __test__ = False
@@ -496,6 +522,7 @@ class TestPulseTracker:
         self.__carry_start = 0   # carry[0] の絶対位置
         self.__next_abs = 0      # 次のチャンクの先頭の絶対位置
         self.__period = self.fs_hz / params.frequency_hz
+        self.__last_onset: int | None = None     # 最後に返したパルスの立ち上がり
         self.last_windows: PulseWindows | None = None
 
     @property
@@ -504,13 +531,22 @@ class TestPulseTracker:
 
     def feed(self, chunk: np.ndarray) -> list[PulseMetrics]:
         chunk = np.asarray(chunk, dtype=np.float64).ravel()
-        start_abs = self.__next_abs
+        seen = self.__next_abs
         self.__next_abs += chunk.shape[0]
         y = np.concatenate([self.__carry, chunk])
         y_start = self.__carry_start
         metrics, windows = analyse_trace(y, self.fs_hz, self.params, index_offset=y_start)
         self.last_windows = windows
-        fresh = [m for m in metrics if m.onset_idx >= start_abs]
+        # 立ち上がりは雑音で数標本ずれて出直すので、返したかどうかは半周期の幅で見る
+        after = (-np.inf if self.__last_onset is None
+                 else self.__last_onset + 0.5 * self.__period)
+        # 前に全体が届いていたのに返さなかったものは、いまも返さない: パルスが始まった
+        # チャンクの折り畳みは、始まる前の無音にも位置を割り当てる
+        slack = 2 * max(_samples(self.params.guard_ms, self.fs_hz), 1)
+        fresh = [m for m in metrics
+                 if m.onset_idx > after and m.offset_idx > seen - slack]
+        if fresh:
+            self.__last_onset = fresh[-1].onset_idx
         # 次回のために末尾 1.5 周期ぶんを持ち越す (パルス + その前のベースライン)。
         keep = int(np.ceil(1.5 * self.__period))
         if y.shape[0] > keep:
@@ -520,6 +556,135 @@ class TestPulseTracker:
             self.__carry = y
             self.__carry_start = y_start
         return fresh
+
+
+# ------------------------------------------------------------------ average
+
+@dataclass(frozen=True)
+class PulseAverage:
+    """続いた ``n_pulses`` 個のパルスを、立ち上がりで揃えて加算平均した 1 周期ぶん。
+
+    添字は記録の先頭からの絶対位置。``wave_pa`` の立ち上がりは :func:`sweep_shape` の
+    「前」の位置にある。
+    """
+
+    wave_pa: np.ndarray
+    n_pulses: int
+    #: 平均に入った区間 ``[start_sample, end_sample)`` (最初の 1 周期の頭から最後の終わりまで)。
+    start_sample: int
+    end_sample: int
+    first_onset_idx: int
+    last_onset_idx: int
+    #: パルスの長さ (平均に入ったパルスの中央値) [標本]。
+    pulse_samples: int
+    #: 立ち上がりが微分で見えたパルスの数。
+    n_edge_resolved: int
+    #: 平均する前の、各パルスのベースラインを集めた雑音。**平均波形からは戻せない。**
+    noise_irms_pa: float | None
+
+
+#: 平均の中で、測れなかったパルスが続いてよい数。実装者の既定。
+MAX_MISSED_PULSES = 2
+
+
+class PulseAverager:
+    """チャンクと、そのチャンクで測れたパルスを順に渡し、``n_pulses`` 個ごとの平均を受け取る。
+
+    平均は重ならない (1 つのパルスは 1 つの平均にだけ入る)。**パルスが途切れたら、そこまでで
+    閉じる** —— 途切れの前と後を 1 本に混ぜない。その平均の ``n_pulses`` は少なくなる。
+    測れなかったパルスが :data:`MAX_MISSED_PULSES` 個までなら途切れとはみなさない (GΩ の
+    seal ではステップが雑音に埋もれ、1 つおきに測れないことがある)。
+    記録の先頭で左側が揃わないパルスと、末尾で右側が揃わないパルスは入らない。
+
+    パルスの有無はチャンク単位で決まる (:func:`locate_pulses`) ので、**始まりと終わりを含む
+    チャンクでは、パルスの無いところも平均に入りうる** (250 ms のチャンクなら最大で
+    その幅)。ステップが小さく見えるので、切り替えの直後の 1 本は抵抗を読まない。
+    """
+
+    def __init__(self, fs_hz: float, params: TestPulseParams, n_pulses: int) -> None:
+        if int(n_pulses) < 1:
+            raise ValueError("n_pulses must be 1 or more; got %r" % (n_pulses,))
+        self.n_pulses = int(n_pulses)
+        self.__fs_hz = float(fs_hz)
+        self.__params = params
+        self.__pre, self.__post = sweep_shape(fs_hz, params)
+        self.__period = fs_hz / params.frequency_hz
+        self.__buffer = np.zeros(0, dtype=np.float64)
+        self.__end = 0                               # buffer の終わりの絶対位置
+        self.__waiting: list[PulseMetrics] = []      # 右側がまだ届いていない
+        self.__block: list[tuple[PulseMetrics, np.ndarray]] = []
+
+    def feed(self, chunk: np.ndarray, pulses: Sequence[PulseMetrics]) -> list[PulseAverage]:
+        y = np.concatenate([self.__buffer, np.asarray(chunk, dtype=np.float64).ravel()])
+        self.__end += y.shape[0] - self.__buffer.shape[0]
+        start = self.__end - y.shape[0]
+        out: list[PulseAverage] = []
+        waiting = self.__waiting + list(pulses)
+        while waiting and waiting[0].onset_idx + self.__post <= self.__end:
+            pulse = waiting.pop(0)
+            lo = pulse.onset_idx - self.__pre
+            if lo < start:                           # 記録の先頭で、左側が無い
+                continue
+            if self.__block and self.__broken(pulse.onset_idx):
+                out.append(self.__close())
+            self.__block.append((pulse, y[lo - start:lo - start + self.__pre + self.__post]))
+            if len(self.__block) == self.n_pulses:
+                out.append(self.__close())
+        self.__waiting = waiting
+        # パルスは終わりが届けば測れる。次の 1 周期ぶんまで届いても無ければ、途切れている
+        if self.__block and not waiting and self.__broken(self.__end - int(self.__period)):
+            out.append(self.__close())
+        # このあと届くパルスの左側 (立ち上がりは 1.5 周期より前に戻らない) を残す
+        keep = min(int(np.ceil(2 * self.__period)), y.shape[0])
+        self.__buffer = y[y.shape[0] - keep:]
+        return out
+
+    def finish(self) -> list[PulseAverage]:
+        """記録の終わり。数の足りない最後の平均を、入っているぶんで閉じる。"""
+        self.__waiting = []
+        return [self.__close()] if self.__block else []
+
+    def __broken(self, onset: int) -> bool:
+        return onset - self.__block[-1][0].onset_idx > (
+            MAX_MISSED_PULSES + 1.5) * self.__period
+
+    def __close(self) -> PulseAverage:
+        block, self.__block = self.__block, []
+        pulses = [p for p, _ in block]
+        parts = []
+        for p, sweep in block:
+            lo, hi = baseline_window(self.__pre, self.__pre + p.offset_idx - p.onset_idx,
+                                     self.__fs_hz, self.__params)
+            parts.append(sweep[max(lo, 0):max(hi, 0)])
+        return PulseAverage(
+            wave_pa=np.mean(np.stack([sweep for _, sweep in block]), axis=0),
+            n_pulses=len(block),
+            start_sample=pulses[0].onset_idx - self.__pre,
+            end_sample=pulses[-1].onset_idx + self.__post,
+            first_onset_idx=pulses[0].onset_idx, last_onset_idx=pulses[-1].onset_idx,
+            pulse_samples=int(np.median([p.offset_idx - p.onset_idx for p in pulses])),
+            n_edge_resolved=sum(p.edge_resolved for p in pulses),
+            noise_irms_pa=irms_pa(np.concatenate(parts)))
+
+
+def analyse_average(average: PulseAverage, fs_hz: float,
+                    params: TestPulseParams) -> PulseMetrics | None:
+    """平均波形 1 本を、パルス 1 つと同じ式で測る。添字は最初のパルスの絶対位置。
+
+    雑音が減っているので ``transient_detected`` は 1 つずつ測ったときより出やすい。
+    """
+    pre, _ = sweep_shape(fs_hz, params)
+    if average.wave_pa.shape[0] != sum(sweep_shape(fs_hz, params)):
+        raise ValueError("The average holds %d samples but one period at %g Hz is %d; "
+                         "frequency_hz must be the one it was averaged with."
+                         % (average.wave_pa.shape[0], params.frequency_hz,
+                            sum(sweep_shape(fs_hz, params))))
+    m = analyse_pulse(average.wave_pa, fs_hz, pre, pre + average.pulse_samples, params)
+    if m is None:
+        return None
+    return replace(m, onset_idx=average.first_onset_idx,
+                   offset_idx=average.first_onset_idx + average.pulse_samples,
+                   edge_resolved=average.n_edge_resolved == average.n_pulses)
 
 
 # ------------------------------------------------------------------ summary / phase
