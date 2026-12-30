@@ -19,8 +19,10 @@ from ylabcommon.ephys.raw_trace import RawRecording
 from ylabcommon.ephys.recording import describe, list_groups, open_recording
 from ylabcommon.ephys.test_pulse import (
     TestPulseParams,
+    PulseAverager,
     TestPulseTracker,
     simulate_response,
+    sweep_shape,
 )
 
 FS = 20000.0
@@ -143,3 +145,94 @@ def test_is_patch_file_and_refusals(tmp_path):
     path = tmp_path / "s.h5"
     _write_session(path, n_chunks=1)[0].close()
     assert PatchRecording.is_patch_file(path)
+
+
+# --- 平均だけの記録 -----------------------------------------------------------
+
+def _write_averages(path, raw=False):
+    """1 s のパルス、1 s の無音、1 s のパルス。20 fps。"""
+    params = TestPulseParams(delta_v_mv=5.0, frequency_hz=20.0)
+    on = simulate_response(FS, 1.0, params, rs_mohm=20.0, rm_mohm=200.0, cm_pf=100.0,
+                           holding_pa=-50.0, noise_pa=2.0, phase=0.3)
+    quiet = np.random.default_rng(1).normal(-50.0, 2.0, 20000)
+    y = np.concatenate([on, quiet, on])
+    w = PatchSessionWriter(path, FS, 1000.0, store_raw=raw)
+    w.set_sync_origin(100.0, 1.7e9)
+    tracker, averager = TestPulseTracker(FS, params), PulseAverager(FS, params, 5)
+    w.set_averaging(sweep_shape(FS, params)[0], averager.n_pulses)
+    for c in range(12):
+        chunk = y[c * 5000:(c + 1) * 5000]
+        pulses = tracker.feed(chunk)
+        w.append_current(chunk, 100.25 + 0.25 * c)
+        w.append_pulses(pulses)
+        w.append_averages(averager.feed(chunk, pulses))
+        for k in range(5):
+            w.append_frame(100.0 + 0.25 * c + 0.05 * k, 0.0, 1, None, c * 5 + k)
+    w.append_averages(averager.finish())
+    return w, y
+
+
+def test_averages_replace_the_time_series_and_map_to_the_video(tmp_path):
+    path = tmp_path / "s.h5"
+    w, y = _write_averages(path)
+    w.close()
+    assert list_groups(path) == []                     # 時系列は無い。あるふりをしない
+    rec = PatchRecording.open(path)
+    assert rec.current_pa is None
+    assert rec.n_samples == 60000 and rec.duration_s == pytest.approx(3.0)
+    assert rec.pulses_per_average == 5
+    first = rec.averages[0]
+    assert first.wave_pa.shape == (1000,) and first.n_pulses == 5
+    cut = [y[o - 250:o + 750] for o in rec.test_pulse["onset_idx"]
+           if first.first_onset_idx <= o <= first.last_onset_idx]
+    np.testing.assert_allclose(first.wave_pa, np.mean(cut, axis=0), atol=1e-3)
+    # フレーム ↔ 平均: 標本の範囲から計算する
+    at = rec.average_at_frame()
+    samples = rec.frame_sample_index()
+    for frame, k in enumerate(at):
+        inside = [i for i, a in enumerate(rec.averages)
+                  if a.start_sample <= samples[frame] < a.end_sample]
+        assert inside == ([] if k < 0 else [k])
+    assert np.all(at[23:39] == -1)                     # 無音の間はどの平均でもない
+    assert rec.frames_of_average(1).shape[0] == 5      # 250 ms に 20 fps
+    # 無音の区間も要約は残る
+    s = rec.current_summary
+    assert s["start_sample"].shape[0] == 12
+    np.testing.assert_allclose(s["mean_pa"][5], y[25000:30000].mean(), atol=1e-3)
+    np.testing.assert_allclose(s["irms_pa"][5], y[25000:30000].std(), atol=1e-3)
+    np.testing.assert_allclose(s["min_pa"][5], y[25000:30000].min(), atol=1e-3)
+    np.testing.assert_allclose(s["max_pa"][5], y[25000:30000].max(), atol=1e-3)
+    d = rec.describe()
+    assert d["raw_saved"] is False and d["n_averages"] == len(rec.averages)
+
+
+def test_the_time_series_can_be_kept_beside_the_averages(tmp_path):
+    path = tmp_path / "s.h5"
+    w, y = _write_averages(path, raw=True)
+    w.close()
+    rec = PatchRecording.open(path)
+    np.testing.assert_allclose(rec.current_pa, y, atol=1e-3)
+    assert rec.averages and rec.describe()["raw_saved"] is True
+    np.testing.assert_allclose(open_recording(path).values(0), y, atol=1e-3)
+
+
+def test_an_unfinished_recording_of_averages_is_readable(tmp_path):
+    w, _ = _write_averages(tmp_path / "s.h5")
+    w.abort()
+    rec = PatchRecording.open(tmp_path / ("s.h5" + WRITING_SUFFIX))
+    assert rec.n_samples == 60000 and rec.averages
+
+
+def test_a_schema_1_recording_still_opens(tmp_path):
+    """平均・要約の表と ``raw_saved`` を持たない、これまでの記録。"""
+    path = tmp_path / "s.h5"
+    w, y = _write_session(path, n_chunks=2)
+    w.close()
+    with h5py.File(path, "a") as f:
+        del f[PATCH_GROUP]["average"], f[PATCH_GROUP]["current_summary"]
+        del f[PATCH_GROUP].attrs["raw_saved"]
+        f[PATCH_GROUP].attrs["schema_version"] = 1
+    rec = PatchRecording.open(path)
+    np.testing.assert_allclose(rec.current_pa, y, atol=1e-3)
+    assert rec.averages == [] and rec.pulses_per_average is None
+    assert np.all(rec.average_at_frame() == -1)

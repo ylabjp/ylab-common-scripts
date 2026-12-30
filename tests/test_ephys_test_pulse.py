@@ -16,7 +16,9 @@ from ylabcommon.ephys.test_pulse import (
     PHASE_WHOLE_CELL,
     PhaseThresholds,
     TestPulseParams,
+    PulseAverager,
     TestPulseTracker,
+    analyse_average,
     analyse_pulse,
     analyse_trace,
     classify_phase,
@@ -195,3 +197,79 @@ def test_tracker_is_silent_before_the_test_pulse_starts():
     got = tracker.feed(y[:5000]) + tracker.feed(y[5000:])
     assert len(got) == 10
     assert all(m.onset_idx >= 10000 for m in got)
+
+
+# --- 取りこぼしと平均 --------------------------------------------------------
+
+@pytest.mark.parametrize("phase", np.arange(0.0, 1.0, 0.05))
+def test_tracker_measures_the_pulses_that_end_in_the_next_chunk(phase):
+    """どの位相でも、チャンクの境目にかかったパルスを落とさず、二重にも数えない。"""
+    y = _whole_cell(duration_s=5.0, phase=float(phase))
+    tracker = TestPulseTracker(FS, P20)
+    onsets = [m.onset_idx for c in range(20) for m in tracker.feed(y[c * 5000:(c + 1) * 5000])]
+    assert 98 <= len(onsets) <= 100          # 100 周期。両端は左右が欠けると測れない
+    assert np.all(np.abs(np.diff(onsets) - 1000) <= 12)
+
+
+def _averages(y, n, chunk=5000):
+    tracker, averager = TestPulseTracker(FS, P20), PulseAverager(FS, P20, n)
+    pulses, out = [], []
+    for lo in range(0, y.shape[0], chunk):
+        got = tracker.feed(y[lo:lo + chunk])
+        pulses += got
+        out += averager.feed(y[lo:lo + chunk], got)
+    return pulses, out + averager.finish()
+
+
+@pytest.mark.parametrize("phase", [0.0, 0.3, 0.7, 0.95])
+def test_every_pulse_goes_into_one_average(phase):
+    y = _whole_cell(duration_s=5.0, phase=phase)
+    pulses, averages = _averages(y, 5)
+    # 端の 1 つは、1 周期ぶんが揃わなければ入らない
+    assert len(pulses) - 2 <= sum(a.n_pulses for a in averages) <= len(pulses)
+    assert [a.n_pulses for a in averages[:-1]] == [5] * (len(averages) - 1)
+    for a, b in zip(averages, averages[1:]):
+        assert abs(b.start_sample - a.end_sample) <= 12        # 隙間なく続く
+    a = averages[3]
+    cut = [y[o - 250:o + 750] for o in (p.onset_idx for p in pulses)
+           if a.first_onset_idx <= o <= a.last_onset_idx]
+    np.testing.assert_allclose(a.wave_pa, np.mean(cut, axis=0))
+    m = analyse_average(a, FS, P20)
+    assert m.onset_idx == a.first_onset_idx
+    assert m.r_total_mohm == pytest.approx(220.0, rel=0.03)
+    assert m.cm_pf == pytest.approx(100.0, rel=0.05)
+
+
+def test_an_average_does_not_span_a_break_in_the_pulses():
+    on = _whole_cell(duration_s=1.0)
+    quiet = np.random.default_rng(3).normal(-50.0, 3.0, 20000)
+    _, averages = _averages(np.concatenate([on, quiet, on]), 200)
+    # 途切れで閉じる (設定の 200 個を待たない)。境目はチャンク 1 つの粗さで決まる
+    assert len(averages) == 2
+    assert averages[0].end_sample <= 20000 + 5000 + 1000
+    assert averages[1].start_sample >= 40000 - 5000 - 1000
+
+
+def test_a_missed_pulse_does_not_close_the_average():
+    y = _whole_cell(duration_s=2.0)
+    pulses, _ = analyse_trace(y, FS, P20)
+    averager = PulseAverager(FS, P20, 10)
+    averages = averager.feed(y, [p for i, p in enumerate(pulses) if i not in (4, 5)])
+    assert [a.n_pulses for a in averages] == [10, 10, 10]
+    assert averages[0].last_onset_idx - averages[0].first_onset_idx == 11 * 1000
+
+
+def test_the_average_keeps_the_noise_of_the_single_pulses():
+    y = simulate_response(FS, 4.0, P20, rs_mohm=20.0, rm_mohm=200.0, cm_pf=100.0,
+                          noise_pa=4.0, phase=0.3)
+    _, averages = _averages(y, 20)
+    assert averages[0].noise_irms_pa == pytest.approx(4.0, rel=0.05)
+    assert np.std(averages[0].wave_pa[110:240]) < 1.5
+
+
+def test_averaging_refuses_a_wrong_count_and_a_wrong_frequency():
+    with pytest.raises(ValueError, match="n_pulses"):
+        PulseAverager(FS, P20, 0)
+    _, averages = _averages(_whole_cell(duration_s=1.0), 5)
+    with pytest.raises(ValueError, match="frequency_hz"):
+        analyse_average(averages[0], FS, TestPulseParams(delta_v_mv=5.0, frequency_hz=50.0))
