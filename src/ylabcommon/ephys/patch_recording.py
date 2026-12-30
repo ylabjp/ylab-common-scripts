@@ -11,7 +11,7 @@ slice-controller のカメラアプリ (patch-clamp mode) が書き、slice-anal
 * **平均だけ** (``raw_saved`` = 偽): テストパルスを N 個ずつ平均した波形
   (``/patch/average``) と、チャンクごとの要約 (``/patch/current_summary``)。
   **パルスの無い区間は要約しか残らない。** ``train_param_000`` は無い
-* **時系列も** (``raw_saved`` = 真。schema 1 の記録はすべてこれ): 電流を **取得直後の h5 と
+* **時系列も** (``raw_saved`` = 真): 電流を **取得直後の h5 と
   同じ** ``train_param_000`` の形で入れる。viewer (``uv run v``) と ``scli info`` と
   :class:`~ylabcommon.ephys.raw_trace.RawRecording` がそのまま開ける
 
@@ -392,7 +392,8 @@ class PatchRecording:
     """patch-clamp mode の記録 1 つ。表は列名 -> 配列の dict。"""
 
     path: Path
-    #: 電流の時系列。平均だけの記録では ``None`` (平均波形を並べて代わりにしない)。
+    #: 電流の時系列。平均だけの記録と ``open(waveforms=False)`` では ``None``
+    #: (平均波形を並べて代わりにしない)。残っているかは :attr:`raw_saved`。
     current_pa: np.ndarray | None
     sampling_rate_hz: float
     attrs: dict[str, Any]
@@ -402,9 +403,14 @@ class PatchRecording:
     tip: dict[str, np.ndarray]
     events: list[dict[str, Any]] = field(default_factory=list)
     target_cell: dict[str, float] | None = None
-    averages: list[PulseAverage] = field(default_factory=list)
-    #: 何個ずつ平均したか (設定値)。平均を持たない記録では ``None``。
+    #: 平均波形の表 (:data:`AVERAGE_COLUMNS`)。波形そのものは :meth:`average` で取る。
+    average_table: dict[str, np.ndarray] = field(default_factory=dict)
+    #: 平均波形 (K, 1 周期)。``open(waveforms=False)`` なら ``None`` (:meth:`average` は使える)。
+    average_waves: np.ndarray | None = None
+    #: 何個ずつ平均したか (設定値) と、波形の中の立ち上がりの位置。平均を設定していない
+    #: 記録では ``None``。
     pulses_per_average: int | None = None
+    average_onset_samples: int | None = None
     current_summary: dict[str, np.ndarray] = field(default_factory=dict)
 
     @staticmethod
@@ -419,7 +425,8 @@ class PatchRecording:
             return False
 
     @classmethod
-    def open(cls, path: str | Path) -> "PatchRecording":
+    def open(cls, path: str | Path, waveforms: bool = True) -> "PatchRecording":
+        """``waveforms`` が偽なら表だけを読む (推移を描くときに波形ぜんぶを読まない)。"""
         p = Path(path)
         if not p.exists():
             raise FileNotFoundError("No patch-clamp recording at %s." % p)
@@ -429,6 +436,9 @@ class PatchRecording:
                                  "recording." % (p, PATCH_GROUP))
             g = f[PATCH_GROUP]
             attrs = {k: _plain(v) for k, v in g.attrs.items()}
+            if attrs.get("schema_version") != SCHEMA_VERSION:
+                raise ValueError("%s has patch schema %s; this version reads %d." % (
+                    p, attrs.get("schema_version"), SCHEMA_VERSION))
             sync = {k: _plain(g["sync"][k][()]) if g["sync"][k].shape == () else
                     np.asarray(g["sync"][k]) for k in g["sync"]}
             camera = {k: np.asarray(g["camera"][k]) for k in g["camera"]}
@@ -445,22 +455,37 @@ class PatchRecording:
             target = None
             if "target_cell" in g:
                 target = {k: float(v) for k, v in g["target_cell"].attrs.items()}
-            averages, per_average = _read_averages(g)
-            current_summary = {k: np.asarray(g["current_summary"][k])
-                               for k in g["current_summary"]} if "current_summary" in g else {}
-        # schema 1 の記録は attr を持たず、時系列が必ずある
+            average = g["average"]
+            table = {c: np.asarray(average[c]) for c in AVERAGE_COLUMNS}
+            # 途中で落ちた記録では、波形だけ書けて表が書けていない行がありうる
+            n = min([average["wave_pa"].shape[0] if "wave_pa" in average else 0]
+                    + [v.shape[0] for v in table.values()])
+            table = {c: v[:n] for c, v in table.items()}
+            waves = None
+            if waveforms:
+                waves = (np.asarray(average["wave_pa"][:n], dtype=np.float64) if n
+                         else np.zeros((0, 0)))
+            per_average = average.attrs.get("pulses_per_average")
+            onset = average.attrs.get("onset_samples")
+            current_summary = {c: np.asarray(g["current_summary"][c])
+                               for c in CURRENT_SUMMARY_COLUMNS}
         current = None
-        if attrs.get("raw_saved", True):
-            rec = RawRecording.open(p, TRAIN_GROUP)
-            current = np.asarray(rec.data, dtype=np.float64)
-            attrs.setdefault("sampling_rate_hz", rec.sampling_rate_khz * 1000.0)
-        return cls(path=p, current_pa=current, averages=averages,
-                   pulses_per_average=per_average, current_summary=current_summary,
+        if waveforms and attrs["raw_saved"]:
+            current = np.asarray(RawRecording.open(p, TRAIN_GROUP).data, dtype=np.float64)
+        return cls(path=p, current_pa=current, average_table=table, average_waves=waves,
+                   pulses_per_average=None if per_average is None else int(per_average),
+                   average_onset_samples=None if onset is None else int(onset),
+                   current_summary=current_summary,
                    sampling_rate_hz=float(attrs["sampling_rate_hz"]),
                    attrs=attrs, sync=sync, camera=camera, test_pulse=pulses, tip=tip,
                    events=events, target_cell=target)
 
     # ------------------------------------------------------------------ 便利
+    @property
+    def raw_saved(self) -> bool:
+        """電流の時系列がファイルに残っているか (読んだかどうかではない)。"""
+        return bool(self.attrs["raw_saved"])
+
     @property
     def n_samples(self) -> int:
         """記録した標本数 (時系列を残していなくても、測った長さ)。"""
@@ -500,15 +525,51 @@ class PatchRecording:
             return None
         return int(np.argmin(np.abs(idx - int(sample))))
 
+    # ------------------------------------------------------------------ 平均波形
+    @property
+    def n_averages(self) -> int:
+        return int(self.average_table["start_sample"].shape[0]) if self.average_table else 0
+
+    def average(self, k: int) -> PulseAverage:
+        """平均波形 ``k``。波形を読まずに開いた記録では、その 1 行だけをファイルから読む。"""
+        if not 0 <= k < self.n_averages:
+            raise IndexError("average %d of %d in %s" % (k, self.n_averages, self.path))
+        if self.average_waves is not None:
+            wave = self.average_waves[k]
+        else:
+            with h5py.File(str(self.path), "r") as f:
+                wave = np.asarray(f[PATCH_GROUP]["average"]["wave_pa"][k], dtype=np.float64)
+        noise = float(self.average_table["noise_irms_pa"][k])
+        return PulseAverage(wave_pa=wave, noise_irms_pa=None if math.isnan(noise) else noise,
+                            **{c: int(self.average_table[c][k]) for c in AVERAGE_INT_COLUMNS})
+
+    @property
+    def averages(self) -> list[PulseAverage]:
+        return [self.average(k) for k in range(self.n_averages)]
+
+    def average_time_ms(self) -> np.ndarray:
+        """平均波形の時間軸 [ms]。立ち上がりが 0。"""
+        if self.average_waves is not None:
+            n = self.average_waves.shape[1]
+        else:
+            n = self.average(0).wave_pa.shape[0] if self.n_averages else 0
+        return (np.arange(n) - (self.average_onset_samples or 0)) / self.sampling_rate_hz * 1000.0
+
+    def __averages_at(self, samples: np.ndarray) -> np.ndarray:
+        if not self.n_averages:
+            return np.full(samples.shape, -1, dtype=np.int64)
+        ends = self.average_table["end_sample"]
+        k = np.searchsorted(self.average_table["start_sample"], samples, side="right") - 1
+        return np.where((k >= 0) & (samples < ends[np.maximum(k, 0)]), k, -1)
+
+    def average_at_sample(self, sample: int) -> int | None:
+        """その標本を含む平均波形の番号。どの平均にも入らなければ ``None``。"""
+        k = int(self.__averages_at(np.array([int(sample)]))[0])
+        return None if k < 0 else k
+
     def average_at_frame(self) -> np.ndarray:
         """各フレームの時刻を含む平均波形の番号。どの平均にも入らない時刻なら -1。"""
-        frames = self.frame_sample_index()
-        if not self.averages:
-            return np.full(frames.shape, -1, dtype=np.int64)
-        starts = np.array([a.start_sample for a in self.averages])
-        ends = np.array([a.end_sample for a in self.averages])
-        k = np.searchsorted(starts, frames, side="right") - 1
-        return np.where((k >= 0) & (frames < ends[np.maximum(k, 0)]), k, -1)
+        return self.__averages_at(self.frame_sample_index())
 
     def frames_of_average(self, k: int) -> np.ndarray:
         """平均波形 ``k`` を作っている間に撮ったフレームの行番号。"""
@@ -530,8 +591,8 @@ class PatchRecording:
             "n_events": len(self.events), "video_file": self.attrs.get("video_file"),
             "video_present": bool(self.video_path and self.video_path.exists()),
             "target_cell": self.target_cell,
-            "raw_saved": self.current_pa is not None,
-            "n_averages": len(self.averages), "pulses_per_average": self.pulses_per_average,
+            "raw_saved": self.raw_saved,
+            "n_averages": self.n_averages, "pulses_per_average": self.pulses_per_average,
         }
         for key in ("created_iso", "camera_id", "test_pulse_mv", "test_pulse_hz",
                     "fps", "width", "height", "stem"):
@@ -542,24 +603,6 @@ class PatchRecording:
             if t.shape[0] > 1:
                 out["frame_interval_ms_median"] = float(np.median(np.diff(t)) * 1000.0)
         return out
-
-
-def _read_averages(patch: h5py.Group) -> tuple[list[PulseAverage], int | None]:
-    if "average" not in patch:
-        return [], None
-    g = patch["average"]
-    per_average = g.attrs.get("pulses_per_average")
-    averages: list[PulseAverage] = []
-    if "wave_pa" in g:
-        waves = np.asarray(g["wave_pa"], dtype=np.float64)
-        table = {c: np.asarray(g[c]) for c in AVERAGE_COLUMNS}
-        # 途中で落ちた記録では、波形だけ書けて表が書けていない行がありうる
-        for i in range(min([waves.shape[0]] + [v.shape[0] for v in table.values()])):
-            noise = float(table["noise_irms_pa"][i])
-            averages.append(PulseAverage(
-                wave_pa=waves[i], noise_irms_pa=None if math.isnan(noise) else noise,
-                **{c: int(table[c][i]) for c in AVERAGE_INT_COLUMNS}))
-    return averages, None if per_average is None else int(per_average)
 
 
 def _plain(value: Any) -> Any:

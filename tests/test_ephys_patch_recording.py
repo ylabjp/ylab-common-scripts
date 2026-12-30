@@ -223,16 +223,36 @@ def test_an_unfinished_recording_of_averages_is_readable(tmp_path):
     assert rec.n_samples == 60000 and rec.averages
 
 
-def test_a_schema_1_recording_still_opens(tmp_path):
-    """平均・要約の表と ``raw_saved`` を持たない、これまでの記録。"""
+def test_tables_alone_are_enough_to_reach_one_waveform(tmp_path):
+    """推移だけ読んで開き、時刻から 1 本だけ波形を取る。"""
     path = tmp_path / "s.h5"
-    w, y = _write_session(path, n_chunks=2)
+    w, _ = _write_averages(path, raw=True)
+    w.close()
+    whole = PatchRecording.open(path)
+    rec = PatchRecording.open(path, waveforms=False)
+    assert rec.current_pa is None and rec.average_waves is None and rec.raw_saved
+    assert rec.n_samples == 60000 and rec.n_averages == whole.n_averages
+    k = rec.average_at_sample(7000)
+    one = rec.average(k)
+    assert one.start_sample <= 7000 < one.end_sample
+    np.testing.assert_array_equal(one.wave_pa, whole.averages[k].wave_pa)
+    assert one.n_pulses == whole.averages[k].n_pulses
+    assert rec.average_at_sample(30000) is None         # パルスの無い区間
+    with pytest.raises(IndexError):
+        rec.average(rec.n_averages)
+    # 時間軸は立ち上がりが 0
+    t = rec.average_time_ms()
+    np.testing.assert_array_equal(t, whole.average_time_ms())
+    assert t.shape == one.wave_pa.shape
+    assert t[sweep_shape(FS, TestPulseParams(delta_v_mv=5.0, frequency_hz=20.0))[0]] == 0.0
+
+
+def test_another_schema_is_refused(tmp_path):
+    path = tmp_path / "s.h5"
+    w, _ = _write_session(path, n_chunks=2)
     w.close()
     with h5py.File(path, "a") as f:
-        del f[PATCH_GROUP]["average"], f[PATCH_GROUP]["current_summary"]
-        del f[PATCH_GROUP].attrs["raw_saved"]
         f[PATCH_GROUP].attrs["schema_version"] = 1
-    rec = PatchRecording.open(path)
-    np.testing.assert_allclose(rec.current_pa, y, atol=1e-3)
-    assert rec.averages == [] and rec.pulses_per_average is None
-    assert np.all(rec.average_at_frame() == -1)
+    with pytest.raises(ValueError, match="patch schema 1"):
+        PatchRecording.open(path)
+
