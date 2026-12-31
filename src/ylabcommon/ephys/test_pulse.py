@@ -172,13 +172,16 @@ def _samples(ms: float, fs_hz: float) -> int:
 
 def baseline_window(onset: int, offset: int, fs_hz: float,
                     params: TestPulseParams) -> tuple[int, int]:
-    """パルスの直前の **ベースライン** の区間 ``[lo, hi)``。holding と雑音を測るところ。"""
+    """パルスの直前の **ベースライン** の区間 ``[lo, hi)``。holding を測るところ。"""
     win = max(int(round((offset - onset) * params.window_fraction)), 2)
     return onset - win, onset - max(_samples(params.guard_ms, fs_hz), 1)
 
 
 def irms_pa(y: np.ndarray) -> float | None:
-    """雑音の大きさ Irms = 平均からのずれの二乗平均平方根。2 点に満たなければ ``None``。"""
+    """渡した標本の、平均からのずれの二乗平均平方根。2 点に満たなければ ``None``。
+
+    帯域は渡したまま。Commander に合わせた雑音は :func:`baseline_irms_pa`。
+    """
     return float(np.std(y)) if y.shape[0] >= 2 else None
 
 
@@ -208,6 +211,69 @@ def sweep_shape(fs_hz: float, params: TestPulseParams) -> tuple[int, int]:
     period = pulse_period(fs_hz, params)
     pre = int(round(period * SWEEP_PRE_FRACTION))
     return pre, period - pre
+
+
+# ------------------------------------------------------------------ noise
+
+#: 雑音の Irms の帯域の上端 [Hz] と次数。MultiClamp 700B Commander の Irms メータに合わせる:
+#: 「The measurement is made with a bandwidth of 30 Hz to 5 kHz (4-pole Butterworth filter)」
+#: (MultiClamp 700B Theory and Operation, "Noise")。下端の 30 Hz は :func:`baseline_irms_pa`。
+IRMS_LOWPASS_HZ = 5000.0
+IRMS_LOWPASS_ORDER = 4
+#: 商用電源の周波数 [Hz]。ハムを偏りなく数える区間の長さを決めるためだけに使う。
+MAINS_HZ = 50.0
+#: 切り出した波形の頭で、低域通過が落ち着くまで待つ時間 [ms] (極の時定数は最長 0.08 ms)。
+_IRMS_SETTLE_MS = 1.0
+
+
+def noise_window(fs_hz: float, params: TestPulseParams) -> tuple[int, int]:
+    """雑音を測る区間 ``[lo, hi)``。:func:`sweep_shape` で切り出した波形の中の位置。
+
+    パルスの直前で終わる。長さは電源の 1 周期、入らなければ半周期: どちらもハムの二乗平均が
+    位相によらない。どちらも入らない速いパルスでは holding と同じ :func:`baseline_window` で、
+    ハムの数え方は位相で変わる。
+    """
+    if not fs_hz > 2 * IRMS_LOWPASS_HZ:
+        raise ValueError("Irms needs sampling above %g Hz; got %g Hz."
+                         % (2 * IRMS_LOWPASS_HZ, fs_hz))
+    pre, _ = sweep_shape(fs_hz, params)
+    lo, hi = baseline_window(pre, pre + pulse_length(fs_hz, params), fs_hz, params)
+    settle = _samples(_IRMS_SETTLE_MS, fs_hz)
+    for cycles in (1.0, 0.5):
+        n = int(round(cycles * fs_hz / MAINS_HZ))
+        if hi - n >= settle:
+            return hi - n, hi
+    return lo, hi
+
+
+def baseline_irms_pa(waves: Sequence[np.ndarray] | np.ndarray, fs_hz: float,
+                     params: TestPulseParams) -> float | None:
+    """続いたパルスの波形 (:class:`PulseSweep` の ``wave_pa``) から、ベースラインの雑音 Irms [pA]。
+
+    Commander の Irms (30 Hz〜5 kHz) に寄せる。**パルスは入らない**: 使うのは立ち上がりより
+    前だけで、フィルタも因果的 (後ろの標本を見ない) なので、ステップも染み込まない。前のパルスの
+    過渡は、減衰が遅ければ裾が残る。
+
+    * 上端: :data:`IRMS_LOWPASS_HZ` の低域通過。A/D の折り返しは戻せない
+    * 下端: 隣り合う 2 パルスごとに共通の平均を引き、二乗平均を全部の組で平均する。遅いドリフトは
+      組の中の変化しか入らず、パルスの数を増やしても増えない。区間が飛び飛びなので 30 Hz の
+      高域通過そのものではなく、10〜30 Hz の揺れは残る
+    * ハム: 20 Hz のパルスでは隣の区間が 50 Hz の逆位相 (2.5 周期後) なので、共通の平均が 0 に
+      なり、減らずに入る。区間ごとに平均を引くと減る。**1 パルスだけ** なら引くしかなく、区間が
+      1 周期に満たなければハムは小さく出る
+    """
+    if len(waves) == 0:
+        return None
+    from scipy.signal import butter, sosfilt, sosfilt_zi
+    lo, hi = noise_window(fs_hz, params)
+    y = np.stack([np.asarray(w, dtype=np.float64)[:hi] for w in waves])
+    sos = butter(IRMS_LOWPASS_ORDER, IRMS_LOWPASS_HZ, fs=fs_hz, output="sos")
+    first = y[:, 0]
+    # 最初の標本がずっと続いていたとみなして始める (holding の段差を作らない)
+    y, _ = sosfilt(sos, y, axis=1, zi=sosfilt_zi(sos)[:, None, :] * first[None, :, None])
+    y = y[:, lo:hi]
+    pairs = np.concatenate([y[:-1], y[1:]], axis=1) if y.shape[0] > 1 else y
+    return float(np.sqrt(np.mean(np.var(pairs, axis=1))))
 
 
 def command_period_mv(fs_hz: float, params: TestPulseParams) -> np.ndarray:
@@ -409,7 +475,7 @@ class PulseAverage:
     end_sample: int
     first_onset_idx: int
     last_onset_idx: int
-    #: 平均する前の、各パルスのベースラインを集めた雑音。**平均波形からは戻せない。**
+    #: 平均する前の各パルスから測った雑音 (:func:`baseline_irms_pa`)。**平均波形からは戻せない。**
     noise_irms_pa: float | None
 
 
@@ -424,9 +490,9 @@ class PulseAverager:
         if int(n_pulses) < 1:
             raise ValueError("n_pulses must be 1 or more; got %r" % (n_pulses,))
         self.n_pulses = int(n_pulses)
+        self.__fs_hz, self.__params = fs_hz, params
+        noise_window(fs_hz, params)          # 雑音を測れない標本化は、記録を始める前に断る
         self.__pre, self.__post = sweep_shape(fs_hz, params)
-        self.__baseline = slice(*baseline_window(
-            self.__pre, self.__pre + pulse_length(fs_hz, params), fs_hz, params))
         self.__block: list[PulseSweep] = []
 
     def feed(self, sweeps: Sequence[PulseSweep]) -> list[PulseAverage]:
@@ -449,7 +515,7 @@ class PulseAverager:
             wave_pa=waves.mean(axis=0), n_pulses=len(block),
             start_sample=first - self.__pre, end_sample=last + self.__post,
             first_onset_idx=first, last_onset_idx=last,
-            noise_irms_pa=irms_pa(waves[:, self.__baseline].ravel()))
+            noise_irms_pa=baseline_irms_pa(waves, self.__fs_hz, self.__params))
 
 
 def analyse_average(average: PulseAverage, fs_hz: float,

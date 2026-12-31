@@ -21,8 +21,10 @@ from ylabcommon.ephys.test_pulse import (
     analyse_average,
     analyse_pulse,
     analyse_sweep,
+    baseline_irms_pa,
     classify_phase,
     command_period_mv,
+    noise_window,
     simulate_response,
     summarize,
     sweep_shape,
@@ -30,6 +32,7 @@ from ylabcommon.ephys.test_pulse import (
 
 FS = 20000.0
 P20 = TestPulseParams(delta_v_mv=5.0, frequency_hz=20.0)
+IN_BAND = np.sqrt(0.5)    # 0〜10 kHz の白色雑音のうち、5 kHz までに入る割合 (rms)
 ONSET = 251      # 指令は 250 標本目で上がり、電流には 1 標本遅れて出る
 
 
@@ -207,7 +210,7 @@ def test_the_average_keeps_the_noise_of_the_single_pulses():
     y = simulate_response(FS, 4.0, P20, rs_mohm=20.0, rm_mohm=200.0, cm_pf=100.0,
                           noise_pa=4.0, first_onset=ONSET)
     _, averages = _averages(y, 20)
-    assert averages[0].noise_irms_pa == pytest.approx(4.0, rel=0.05)
+    assert averages[0].noise_irms_pa == pytest.approx(IN_BAND * 4.0, rel=0.05)
     assert np.std(averages[0].wave_pa[110:240]) < 1.5
 
 
@@ -217,3 +220,67 @@ def test_averaging_refuses_a_wrong_count_and_a_wrong_frequency():
     _, averages = _averages(_whole_cell(duration_s=1.0), 5)
     with pytest.raises(ValueError, match="frequency_hz"):
         analyse_average(averages[0], FS, TestPulseParams(delta_v_mv=5.0, frequency_hz=50.0))
+
+
+# --- 雑音 (Commander の Irms: 30 Hz〜5 kHz、4 次 Butterworth) -------------------------
+
+def _irms(background, params=P20, pulses=5, **circuit):
+    """パルスの応答に背景を足し、``pulses`` 個ごとの Irms を返す。"""
+    circuit = {"rs_mohm": 5.0, "rm_mohm": 2.0, "cm_pf": 0.0, **circuit}
+    first = sweep_shape(FS, params)[0] + 1
+    y = background + simulate_response(FS, len(background) / FS, params, holding_pa=-50.0,
+                                       first_onset=first, **circuit)
+    waves = [s.wave_pa for s in PulseSweeps(FS, params, first).feed(y)]
+    return np.array([baseline_irms_pa(waves[i:i + pulses], FS, params)
+                     for i in range(0, len(waves) - pulses + 1, pulses)])
+
+
+def _white(sd, seconds=20.0):
+    return np.random.default_rng(5).normal(0.0, sd, int(seconds * FS))
+
+
+def _sine(rms, hz, phase=0.0, seconds=20.0):
+    t = np.arange(int(seconds * FS)) / FS
+    return rms * np.sqrt(2.0) * np.sin(2 * np.pi * hz * t + phase)
+
+
+def test_irms_has_the_bandwidth_of_the_commander():
+    assert _irms(_white(4.0)).mean() == pytest.approx(IN_BAND * 4.0, rel=0.02)
+    assert _irms(_sine(3.0, 1000.0)).mean() == pytest.approx(3.0, rel=0.02)
+    assert _irms(_sine(3.0, 5000.0)).mean() == pytest.approx(3.0 * np.sqrt(0.5), rel=0.02)
+    assert _irms(_sine(3.0, 9000.0)).max() < 0.05
+
+
+@pytest.mark.parametrize("phase", np.arange(8) * np.pi / 8)
+@pytest.mark.parametrize("hz", [5.0, 10.0, 20.0])
+def test_irms_counts_the_mains_hum_whatever_its_phase(hz, phase):
+    params = TestPulseParams(delta_v_mv=5.0, frequency_hz=hz)
+    np.testing.assert_allclose(_irms(_sine(3.0, 50.0, phase), params), 3.0, rtol=0.01)
+
+
+def test_irms_does_not_contain_the_command_pulse():
+    background = _white(3.0)
+    alone = _irms(background, rs_mohm=1e6, rm_mohm=1e6)       # 電流に出ないパルス
+    pipette = _irms(background)                                # 7 MOhm: 約 700 pA のステップ
+    cell = _irms(background, rs_mohm=20.0, rm_mohm=200.0, cm_pf=100.0)
+    np.testing.assert_allclose(pipette, alone, rtol=1e-3)
+    np.testing.assert_allclose(cell, alone, rtol=0.01)
+
+
+def test_a_slow_drift_does_not_grow_with_the_number_of_pulses():
+    drift = 20.0 * np.arange(int(20.0 * FS)) / FS              # 20 pA/s
+    still, few, many = (_irms(_white(3.0), pulses=5), _irms(_white(3.0) + drift, pulses=5),
+                        _irms(_white(3.0) + drift, pulses=100))
+    assert few.mean() == pytest.approx(still.mean(), rel=0.05)
+    assert many.mean() == pytest.approx(still.mean(), rel=0.05)
+
+
+def test_the_noise_window_ends_before_the_pulse_and_spans_the_mains():
+    assert noise_window(FS, P20) == (44, 244)                  # 10 ms = 50 Hz の半周期
+    assert noise_window(FS, TestPulseParams(5.0, 10.0)) == (94, 494)       # 20 ms = 1 周期
+    assert noise_window(FS, TestPulseParams(5.0, 50.0)) == (40, 94)        # どちらも入らない
+
+
+def test_irms_needs_sampling_above_twice_the_band():
+    with pytest.raises(ValueError, match="sampling above 10000 Hz"):
+        PulseAverager(10000.0, P20, 5)
