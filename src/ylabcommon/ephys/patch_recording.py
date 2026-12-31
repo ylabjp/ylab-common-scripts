@@ -21,7 +21,9 @@ slice-controller のカメラアプリ (patch-clamp mode) が書き、slice-anal
     /train_param_000/param/*             sampling_rate_in_kHz, config_name,
                                          train_sample_number, acquired_* ...
     /patch/average/wave_pa         (K, 1 周期) float32  平均波形 [pA]。attrs: onset_samples
-                                         (立ち上がりの位置)、pulses_per_average (設定の N)
+                                         (立ち上がりの位置)、pulses_per_average (設定の N)、
+                                         noise_lowpass_hz (noise_irms_pa の帯域の上端 [Hz]。
+                                         無い記録はフィルタ前の値)
     /patch/average/<column>        (K,)  :data:`AVERAGE_COLUMNS` (どの標本からどこまでの、
                                          何個の平均か)
     /patch/current_summary/<column>(C,)  :data:`CURRENT_SUMMARY_COLUMNS` (チャンクごと)
@@ -69,7 +71,8 @@ import h5py
 import numpy as np
 
 from ylabcommon.ephys.raw_trace import RawRecording
-from ylabcommon.ephys.test_pulse import PulseAverage, PulseMetrics, irms_pa
+from ylabcommon.ephys.test_pulse import (
+    IRMS_LOWPASS_HZ, PulseAverage, PulseMetrics, irms_pa)
 
 SCHEMA_VERSION = 3
 TRAIN_GROUP = "train_param_000"
@@ -94,7 +97,7 @@ AVERAGE_COLUMNS = ("start_sample", "end_sample", "n_pulses", "first_onset_idx",
                    "last_onset_idx", "noise_irms_pa")
 AVERAGE_INT_COLUMNS = AVERAGE_COLUMNS[:-1]
 #: ``/patch/current_summary`` の列。``irms_pa`` はチャンク全体の平均からのずれなので、
-#: パルスのあるチャンクではステップも入る (ベースラインの雑音は average の ``noise_irms_pa``)。
+#: パルスのあるチャンクではステップも入る。フィルタも掛けない (ベースラインの雑音は average の ``noise_irms_pa``)。
 CURRENT_SUMMARY_COLUMNS = ("start_sample", "end_sample", "mean_pa", "irms_pa",
                            "min_pa", "max_pa")
 EVENT_COLUMNS = ("perf_s", "sample", "label", "note")
@@ -251,6 +254,7 @@ class PatchSessionWriter:
         g = self.__f[PATCH_GROUP]["average"]
         g.attrs["onset_samples"] = int(onset_samples)
         g.attrs["pulses_per_average"] = int(pulses_per_average)
+        g.attrs["noise_lowpass_hz"] = IRMS_LOWPASS_HZ
 
     def append_averages(self, averages: list[PulseAverage]) -> None:
         if not averages:
