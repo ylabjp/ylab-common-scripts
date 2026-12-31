@@ -17,6 +17,7 @@ from ylabcommon.ephys.test_pulse import (
     PhaseThresholds,
     PulseAverager,
     PulseSweeps,
+    IrmsMeter,
     TestPulseParams,
     analyse_average,
     analyse_pulse,
@@ -284,3 +285,31 @@ def test_the_noise_window_ends_before_the_pulse_and_spans_the_mains():
 def test_irms_needs_sampling_above_twice_the_band():
     with pytest.raises(ValueError, match="sampling above 10000 Hz"):
         PulseAverager(10000.0, P20, 5)
+
+
+def _meter(y, chunk=5000):
+    meter = IrmsMeter(FS)
+    return [meter.feed(y[i:i + chunk]) for i in range(0, len(y), chunk)]
+
+
+@pytest.mark.parametrize("hz, expected", [(1.0, 0.0), (30.0, np.sqrt(0.5)), (50.0, 0.992),
+                                          (1000.0, 1.0), (5000.0, np.sqrt(0.5)), (9000.0, 0.0)])
+def test_the_meter_has_the_band_of_the_commander(hz, expected):
+    y = -300.0 + _sine(3.0, hz, phase=0.7)                      # holding は入らない
+    later = np.array(_meter(y)[4:])
+    assert np.sqrt(np.mean(later ** 2)) == pytest.approx(3.0 * expected, abs=0.03)
+
+
+def test_the_meter_does_not_depend_on_the_chunks():
+    y = -300.0 + _white(3.0, 2.0)
+    once, many = _meter(y, len(y)), _meter(y, 500)
+    assert many[:8] == [None] * 8                               # 0.2 s は値を出さない
+    assert np.sqrt(np.mean(np.square(many[8:]))) == pytest.approx(once[0])
+    assert once[0] == pytest.approx(IN_BAND * 3.0, rel=0.03)
+
+
+def test_the_first_value_is_free_of_the_transient_of_the_last_pulse():
+    t = np.arange(5000) / FS
+    quiet = _white(3.0, 0.25)
+    pulse_tail = 250.0 * np.exp(-t / 5e-3)                      # tau 5 ms
+    assert _meter(quiet + pulse_tail)[0] == pytest.approx(_meter(quiet)[0], rel=0.01)

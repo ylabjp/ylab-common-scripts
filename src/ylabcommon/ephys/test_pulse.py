@@ -217,7 +217,8 @@ def sweep_shape(fs_hz: float, params: TestPulseParams) -> tuple[int, int]:
 
 #: 雑音の Irms の帯域の上端 [Hz] と次数。MultiClamp 700B Commander の Irms メータに合わせる:
 #: 「The measurement is made with a bandwidth of 30 Hz to 5 kHz (4-pole Butterworth filter)」
-#: (MultiClamp 700B Theory and Operation, "Noise")。下端の 30 Hz は :func:`baseline_irms_pa`。
+#: (MultiClamp 700B Theory and Operation, "Noise")。下端も 4 次としたのは実装者の読み。
+IRMS_HIGHPASS_HZ = 30.0
 IRMS_LOWPASS_HZ = 5000.0
 IRMS_LOWPASS_ORDER = 4
 #: 商用電源の周波数 [Hz]。ハムを偏りなく数える区間の長さを決めるためだけに使う。
@@ -233,9 +234,7 @@ def noise_window(fs_hz: float, params: TestPulseParams) -> tuple[int, int]:
     位相によらない。どちらも入らない速いパルスでは holding と同じ :func:`baseline_window` で、
     ハムの数え方は位相で変わる。
     """
-    if not fs_hz > 2 * IRMS_LOWPASS_HZ:
-        raise ValueError("Irms needs sampling above %g Hz; got %g Hz."
-                         % (2 * IRMS_LOWPASS_HZ, fs_hz))
+    _require_irms_sampling(fs_hz)
     pre, _ = sweep_shape(fs_hz, params)
     lo, hi = baseline_window(pre, pre + pulse_length(fs_hz, params), fs_hz, params)
     settle = _samples(_IRMS_SETTLE_MS, fs_hz)
@@ -246,11 +245,52 @@ def noise_window(fs_hz: float, params: TestPulseParams) -> tuple[int, int]:
     return lo, hi
 
 
+def _require_irms_sampling(fs_hz: float) -> None:
+    if not fs_hz > 2 * IRMS_LOWPASS_HZ:
+        raise ValueError("Irms needs sampling above %g Hz; got %g Hz."
+                         % (2 * IRMS_LOWPASS_HZ, fs_hz))
+
+
+class IrmsMeter:
+    """**パルスを出していない** 連続した電流の Irms [pA] (30 Hz〜5 kHz)。Commander のメータと同じ帯域。
+
+    チャンクを順に渡すと、そのチャンクの値を返す。フィルタはチャンクをまたいで続く。
+    最初の :data:`SETTLE_S` は、フィルタの立ち上がりと直前のパルスの過渡が入るので使わない
+    (それが終わるまで ``None``)。
+    """
+
+    #: 高域通過の最も遅い極の時定数 (約 14 ms) の 14 倍。
+    SETTLE_S = 0.2
+
+    def __init__(self, fs_hz: float) -> None:
+        from scipy.signal import butter
+        _require_irms_sampling(fs_hz)
+        self.__sos = np.concatenate([
+            butter(IRMS_LOWPASS_ORDER, IRMS_HIGHPASS_HZ, "highpass", fs=fs_hz, output="sos"),
+            butter(IRMS_LOWPASS_ORDER, IRMS_LOWPASS_HZ, "lowpass", fs=fs_hz, output="sos")])
+        self.__state: np.ndarray | None = None
+        self.__skip = int(round(self.SETTLE_S * fs_hz))
+
+    def feed(self, chunk: np.ndarray) -> float | None:
+        from scipy.signal import sosfilt, sosfilt_zi
+        y = np.asarray(chunk, dtype=np.float64).ravel()
+        if y.shape[0] == 0:
+            return None
+        if self.__state is None:
+            # holding の段差を作らない
+            self.__state = sosfilt_zi(self.__sos) * y[0]
+        y, self.__state = sosfilt(self.__sos, y, zi=self.__state)
+        skip, self.__skip = self.__skip, max(self.__skip - y.shape[0], 0)
+        y = y[skip:]
+        return float(np.sqrt(np.mean(y ** 2))) if y.shape[0] else None
+
+
 def baseline_irms_pa(waves: Sequence[np.ndarray] | np.ndarray, fs_hz: float,
                      params: TestPulseParams) -> float | None:
     """続いたパルスの波形 (:class:`PulseSweep` の ``wave_pa``) から、ベースラインの雑音 Irms [pA]。
 
-    Commander の Irms (30 Hz〜5 kHz) に寄せる。**パルスは入らない**: 使うのは立ち上がりより
+    Commander の Irms (30 Hz〜5 kHz) の **近似**。同じ帯域で測るのはパルスを止めたときの
+    :class:`IrmsMeter`。**パルスは入らない**: 使うのは立ち上がりより
     前だけで、フィルタも因果的 (後ろの標本を見ない) なので、ステップも染み込まない。前のパルスの
     過渡は、減衰が遅ければ裾が残る。
 
