@@ -81,6 +81,7 @@ __all__ = [
     "resolve_day_date",
     "find_scheduled_configs",
     "format_day_code",
+    "phase_code",
     "format_mouse_code",
     "default_sessions",
     "ScheduledMouse",
@@ -1185,10 +1186,23 @@ def _rel_labels(offset: int) -> Tuple[str, str]:
     return key, label
 
 
-def _phase_code(phase: str) -> str:
-    """数値 phase は 2 桁ゼロ詰め("1"->"01")、それ以外("5-5")はそのまま。"""
+def phase_code(phase: str) -> str:
+    """The spelling of a phase in a record name: a number is two digits, the rest as written.
+
+    ``"4"`` and ``"04"`` -> ``"04"``; ``"5-1"`` and ``"test"`` stay as they are.
+
+    **This is the one definition of how a phase is spelled**, for writing a name
+    (:func:`format_day_code`) and for reading one back. Record names took two digits in
+    2026-09, so a day recorded before then says ``phase4`` and one after says ``phase04``
+    for the same phase: put the phase part of either through here and they compare equal.
+    It is idempotent, so a name that is already right is returned unchanged.
+    """
     p = (phase or "").strip()
     return f"{int(p):02d}" if p.isdigit() else p
+
+
+#: Kept for the callers that used the private name before it was made public.
+_phase_code = phase_code
 
 
 def format_day_code(day: int, phase: str = "", session: Optional[int] = None) -> str:
@@ -1201,7 +1215,7 @@ def format_day_code(day: int, phase: str = "", session: Optional[int] = None) ->
     code = f"day{day:02d}"
     if (phase or "").strip():
         s = f"S{session:02d}" if session is not None else ""
-        code += f"-phase{_phase_code(phase)}{s}"
+        code += f"-phase{phase_code(phase)}{s}"
     return code
 
 
