@@ -37,7 +37,7 @@ CANONICAL_KEY = "blanking"
 
 
 class CanonicalResultExists(FileExistsError):
-    """書こうとした名前に、正の検出 (``roicli sepsc``) の結果がある。"""
+    """書こうとした名前に、正の検出 (``roicli sepsc``) の結果か、読めない結果がある。"""
 
 
 def result_basename(source_file: str) -> str:
@@ -147,15 +147,18 @@ def refuse_canonical_result(session_dir: str | Path, source_file: str) -> None:
     仮の結果で正の結果を消さない。:func:`save_result` が必ず呼ぶ。書かずに訊けるのは、
     dry-run が書いたときと同じ答えを出せるように。
 
-    JSON として読めないファイルは正の結果とみなさない (slice-analysis の判定と同じ)。
+    JSON として読めないファイルも断る。どちらの検出のものか分からず、上書きすると正の結果を
+    失いうる (slice-analysis の ``canonical_results_in_the_way`` と同じ判定)。
     """
     path = result_path_for(session_dir, source_file)
     if not path.exists():
         return
     try:
         existing = json.loads(path.read_text(encoding="utf-8"))
-    except ValueError:
-        return
+    except ValueError as e:
+        raise CanonicalResultExists(
+            "%s cannot be read as JSON (%s); it may hold the canonical result of 'roicli sepsc', "
+            "so it is not overwritten." % (path, e)) from e
     if isinstance(existing, dict) and CANONICAL_KEY in existing:
         raise CanonicalResultExists(
             "%s holds the canonical result written by 'roicli sepsc'; "
@@ -171,7 +174,7 @@ def save_result(session_dir: str | Path, result: MepscResult,
     と同じ理由)。
 
     Raises:
-        CanonicalResultExists: 正の検出の結果が既にある (:func:`refuse_canonical_result`)。
+        CanonicalResultExists: 正の検出の結果か、読めない結果が既にある (:func:`refuse_canonical_result`)。
     """
     out_dir = Path(session_dir)
     refuse_canonical_result(out_dir, result.source_file)
