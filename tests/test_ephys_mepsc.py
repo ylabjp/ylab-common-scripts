@@ -368,6 +368,19 @@ def test_a_provisional_result_is_replaced_as_before(tmp_path):
     assert load_result(again).n_included == 1
 
 
+@pytest.mark.parametrize("content", [b'{"blanking": "blan', b"", b"\xff\xfe\x00"])
+def test_an_unreadable_result_is_not_overwritten(tmp_path, content):
+    """途中で切れた・空の・文字として読めない結果は、どちらの検出のものか分からない。上書きしない。"""
+    broken = tmp_path / ("V-test_1" + RESULT_SUFFIX)
+    broken.write_bytes(content)
+
+    with pytest.raises(CanonicalResultExists, match="cannot be read"):
+        save_result(tmp_path, _provisional("V-test_1_df.h5"))
+
+    assert broken.read_bytes() == content
+    assert [p.name for p in tmp_path.iterdir()] == [broken.name]
+
+
 def test_the_refusal_can_be_asked_before_writing(tmp_path):
     """dry-run が「書いたら何が起きるか」を言えるように、書かずに訊けること。"""
     refuse_canonical_result(tmp_path, "V-test_1_df.h5")               # 何も無い
